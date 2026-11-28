@@ -1,0 +1,12 @@
+/work/
+/depot_tools/
+/artifacts/
+/logs/
+__pycache__/
+*.pyc
+*.log
+*.pid
+*.exitcode
+.env
+.env.*
+*.local.*

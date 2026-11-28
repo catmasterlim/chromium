@@ -1,0 +1,52 @@
+{
+  "schema": 1,
+  "version": "0.6.0",
+  "upstream": {
+    "url": "https://chromium.googlesource.com/chromium/src.git",
+    "revision": "99d4d5285e50ae5c7d225cb583d8a4b257f736ec"
+  },
+  "legacy": {
+    "repository": "https://github.com/catmasterlim/chromium",
+    "revision": "d7e0f078e05728556fba60d6f48541262c018565",
+    "tag": "simpbrowser-v0.6.0"
+  },
+  "patches": [
+    {
+      "path": "patches/0001-simpbrowser.patch",
+      "sha256": "0523c67217c9adf5238f1abcbfdd505435d5ca269d799595e1c4a0e6283390e2"
+    }
+  ],
+  "source_files": {
+    ".gitignore": "4d9b4fef653682248195744400d1572152ed928240cf68de78763ba92e8a5433",
+    "chrome/app/chromium_strings.grd": "3f1509f6a26603443a17127da0cc5b3b2d7c075730185892f7b659c97fe16552",
+    "chrome/app/theme/chromium/BRANDING": "8169b1357b1dcda3781740e0453afd7b02cdc1455ddef1e4a1f402f3a9739a5c",
+    "chrome/renderer/BUILD.gn": "52201807e6e8c8d4af9d9fbfaa745ce53afdc195c2ff05c485d36c1ff7dcf7e7",
+    "chrome/renderer/chrome_content_renderer_client.cc": "883672b692502a5d0dd82ba9d11ba35b41bb67c3358e49eb5836c23e02427d58",
+    "chrome/renderer/chrome_render_frame_observer.cc": "d8eaee55fe68904e27bf5d5b4abfbca90a7ae1885833edeb5e49bd2bde4f9868",
+    "chrome/renderer/resources/renderer_resources.grd": "269e8b86737227f4a28eebaa3bd2a98e8984da57728d3be7737824fdad9828c8",
+    "chrome/renderer/resources/simpbrowser_youtube.js": "06db1936049c596808eb07caf54938bffef20b21cadbeac2bde1bd2201e90e2b",
+    "chrome/renderer/simpbrowser_youtube.cc": "8bd476370822c4ba1d42627e9f1b571c7a7f09f3c29ca30acc022ca457a1f1f1",
+    "chrome/renderer/simpbrowser_youtube.h": "51787023ac8b7666d5bb84970b3a393741c0381adb0b36538bda793ea1450823"
+  },
+  "tooling_files": {
+    ".gitignore": "17108e028bfb2fb82d4d4961e4ecd9afaa9ed02cc1963edbf0a746f16abf4dc2",
+    "build-env.cmd": "1c3743dfce226d8765c6ffbe1f0cd021b98855d7a7245fe80152bbd89a957a96",
+    "build-release-linux.sh": "2b3602836eb9e9a1ace1bc4b3f88b96587121318f1c94efa5a0821867742b430",
+    "build-release.cmd": "ff0ae49aa4d8d42da6c8062a6962eeb23a1e39281b4c18b5a026f2f807e847a8",
+    "build-youtube.cmd": "b3e86f41785706e250c200045a29606e42ed7e2021acf0278a483a89165e1983",
+    "build.cmd": "5da8db2b6d4a6b7f1332e1ed58988e42eefc559cfe9d3a044afbe3d4451bcf31",
+    "organize-logs.ps1": "fcff99bb3e45456b2e22a8d187cea9d9aabb6eb71466bedd2d1acb70521bd434",
+    "package-linux.py": "dafb8784e5cb91f5374ee9c3505e34aa040cd28356252a38263466c711fe5cea",
+    "README.md": "db5fc31886f9f6552a12767e66ed5290650334abab5e20b4b52952c9d62e8985",
+    "SimpBrowser-Release.cmd": "639a1e7d8ce8eb05f78760ecfe4c4d19fd1f1f96a546e05677ce909b0119d831",
+    "SimpBrowser.cmd": "23a51d3a91e82a5b1b85632ccde14c1dd6eda3a1b8f03966f67c128eb6a7d34d",
+    "SimpBrowser.sh": "263538cf9f9c8e747a57365d3fc7f3c3d4babc2e7f58756f6dc5aca131d1c2db",
+    "smoke-test.mjs": "a2e0715953ad5d9b5c42f7ea5bb30872e230e0b967a5cb14bde601fc83fbd5ba",
+    "test-youtube.mjs": "cedca791b6e81e0b94b01d43170c8c1dcb2618ae9a8a5efebf97630250d176b2",
+    "verify-linux.sh": "78a41016b035253cc7916c3b54d96e13363067140e8ef227a5fee1c2f4bcdb66",
+    "verify-release.cmd": "eb1da47df2d0acc20d404ea50e804c323949f0c4a31f698b7e54b5cda0e849c7",
+    "verify.cmd": "872e21fcb73779b8e1e73d107ddeb98250dcc086e6fb7674beb9a480c7d90484",
+    "VERSION": "97a5d6e540a6120d09c39ddb667e0e8e2bac7fcc2ffef813b82e08fd60365bce",
+    "YOUTUBE.md": "1ade23fa61d2f8e4ce490b941afc7a289c13b6f559fd42a6e12c98587df84c37"
+  }
+}
