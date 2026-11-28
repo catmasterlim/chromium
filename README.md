@@ -1,6 +1,7 @@
 # SimpBrowser
 
-Chromium 전체를 포크하지 않고 **변경 패치와 빌드 도구만** 관리하는 저장소입니다.
+기존 `catmasterlim/chromium` 저장소의 **독립 브랜치 `simpbrowser-build`**입니다.
+Chromium 전체 이력과 연결되지 않으며, **변경 패치와 빌드 도구만** 관리합니다.
 현재 버전은 **0.6.0 / YouTube 모듈 v6**입니다.
 
 - 원본: Chromium `99d4d5285e50ae5c7d225cb583d8a4b257f736ec` (160.0.8156.0)
@@ -24,7 +25,7 @@ Python 3.11 이상과 Git이 필요합니다. 아래 명령은 처음 실행할 
 원본을 내려받습니다**. 이 프로젝트의 Git clone 용량과 전체 빌드 다운로드 용량은 다릅니다.
 
 ```bash
-git clone https://github.com/catmasterlim/SimpBrowser.git
+git clone --single-branch --branch simpbrowser-build https://github.com/catmasterlim/chromium.git SimpBrowser
 cd SimpBrowser
 python scripts/prepare.py
 ```
@@ -78,7 +79,8 @@ python -m unittest discover -s tests -v
 그 버전은 Windows에서 기능 검사 44개와 기본 검사 5개를 통과했고, 실제 광고 자동
 스킵과 1080p 재생도 확인했습니다. Linux 실행 파일은 아직 빌드·검증되지 않았습니다.
 이관 검증은 패치의 원본 적용 가능 여부, 기존 기능과의 일치, 준비 도구의 안전한 재실행을 확인합니다.
-기존 포크·태그·릴리스는 삭제하거나 변경하지 않았습니다.
+기존 `main`·`simpbrowser` 브랜치와 기존 태그·릴리스는 유지합니다.
+전체 이력을 받지 않으려면 clone할 때 위의 `--single-branch` 옵션을 사용하세요.
 
 사용법·상세 동작은 [tooling/YOUTUBE.md](tooling/YOUTUBE.md)를 참고하세요.
 Chromium의 라이선스는 [LICENSE](LICENSE), 각 변경 파일의 저작권 표시는 패치 안에 유지합니다.
