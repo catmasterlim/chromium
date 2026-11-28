@@ -5,14 +5,18 @@ import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const artifacts = path.join(root, 'simpbrowser/test-results');
+const release = process.argv.includes('--release');
+const build = process.argv.find(arg => arg.startsWith('--build-dir='))?.slice(12) ||
+  (release ? (process.platform === 'win32' ? 'Release' : 'ReleaseLinux') : 'SimpBrowser');
+const executable = process.platform === 'win32' ? 'chrome.exe' : 'chrome';
+const artifacts = path.join(root, 'simpbrowser/test-results', release ? 'release' : '.');
 const profile = path.join(artifacts, `profile-${Date.now()}`);
 await mkdir(profile, { recursive: true });
-const browser = spawn(path.join(root, 'out/SimpBrowser/chrome.exe'), [
+const browser = spawn(path.join(root, `out/${build}/${executable}`), [
   '--headless', '--mute-audio', '--remote-debugging-port=0', '--remote-debugging-address=127.0.0.1',
   `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check',
-  'about:blank',
-], { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
+  '--autoplay-policy=no-user-gesture-required', 'about:blank',
+], { windowsHide: true, detached: process.platform !== 'win32', stdio: ['ignore', 'ignore', 'pipe'] });
 let stderr = '';
 let spawnError;
 browser.on('error', error => { spawnError = error; });
@@ -77,6 +81,13 @@ try {
   })()`);
   assert.ok(media.currentTime > 0.1 && media.width === 320 && !media.error, JSON.stringify(media));
   results.checks.push({ name: 'webm-playback', passed: true, details: media });
+  const codecSupport = await evaluate(`({h264:MediaSource.isTypeSupported('video/mp4; codecs="avc1.640028"'),aac:MediaSource.isTypeSupported('audio/mp4; codecs="mp4a.40.2"')})`);
+  assert.equal(codecSupport.h264, true, 'H.264 support is required for live video');
+  assert.equal(codecSupport.aac, true, 'AAC support is required for live audio');
+  const mp4 = await readFile(path.join(root, 'media/test/data/bear.mp4'));
+  const mp4Media = await evaluate(`(async()=>{const video=document.createElement('video');video.muted=true;video.playsInline=true;document.body.append(video);video.src=${JSON.stringify('data:video/mp4;base64,'+mp4.toString('base64'))};let playError;try{await video.play()}catch(e){playError=String(e)}await new Promise(r=>setTimeout(r,750));return {time:video.currentTime,width:video.videoWidth,height:video.videoHeight,error:video.error?.code,message:video.error?.message,playError,ready:video.readyState}})()`);
+  assert.ok(mp4Media.time > 0.1 && mp4Media.width === 320 && !mp4Media.error, JSON.stringify(mp4Media));
+  results.checks.push({name:'h264-aac-mp4-playback',passed:true,details:{...codecSupport,...mp4Media}});
   const screenshot = await call('Page.captureScreenshot', { format: 'png' });
   await writeFile(path.join(artifacts, 'smoke.png'), Buffer.from(screenshot.data, 'base64'));
   await call('Page.navigate', { url: 'https://www.youtube.com/' });
@@ -97,7 +108,11 @@ try {
   socket?.close();
   browser.stderr.destroy();
   browser.unref();
-  if (browser.pid) {
+  if (browser.pid && process.platform !== 'win32') {
+    try { process.kill(-browser.pid, 'SIGTERM'); }
+    catch (error) { if (error.code !== 'ESRCH') console.error(error.message); }
+  }
+  if (browser.pid && process.platform === 'win32') {
     const cleanup = spawn('taskkill', ['/PID', String(browser.pid), '/T', '/F'],
         { windowsHide: true, stdio: 'ignore' });
     cleanup.on('error', () => {});

@@ -1,51 +1,62 @@
-# SimpBrowser
+# SimpBrowser 0.6.0
 
-Chromium fork with SimpBrowser branding, YouTube quality controls, ad request
-filtering, and local diagnostics. See [YOUTUBE.md](YOUTUBE.md) for UI and scope.
+Chromium 160.0.8156.0 fork with YouTube quality controls and independent ad options.
+The bundled module is v6. See [YOUTUBE.md](YOUTUBE.md) for usage and diagnostics.
 
-## Windows setup
+Default options: official skip-button automation on; request/data blocking, muting,
+and forced seeking off. Auto-skip waits a fresh random 0–1.3 seconds and uses a
+private, target-checked Blink activation callback without transient user activation.
+Alt+Shift+Y shows the settings. AAC/H.264 support is enabled.
 
-Use Chromium's standard `depot_tools`/`gclient` checkout and dependency setup:
-[Windows build instructions](../docs/windows_build_instructions.md).
-Install the Visual Studio C++/ATL components and Windows SDK required by that
-revision. Put `depot_tools` on PATH or set `SIMPBROWSER_DEPOT_TOOLS`.
-The helper locates Visual Studio with `vswhere`; `vs2026_install` can override it.
-Node.js 24 is needed for the browser tests. No npm dependencies are required.
+## Windows
 
-Run from this directory:
-
-```powershell
-.\build.cmd                              # Development build: out/SimpBrowser
-.\build-youtube.cmd                      # Incremental build + browser tests
-.\build-release.cmd --configure-only     # Validate release configuration only
-.\build-release.cmd                      # Optimized build: out/Release
-.\SimpBrowser-Release.cmd                # Separate release profile
-```
-
-Release uses `is_debug=false`, `is_component_build=false`, disabled debug symbols
-and DCHECKs, and 8 parallel jobs. It is not Google's official/PGO build.
-An initial build can take several hours. Rerunning resumes incremental work.
-Close browsers using the output directory before replacing DLLs/resources.
-Keep the output directory's resources with `chrome.exe`.
-
-## Verification
+Use Chromium's [Windows setup](../docs/windows_build_instructions.md), Node.js 24+,
+and depot_tools on PATH (or `SIMPBROWSER_DEPOT_TOOLS`). Visual Studio is located
+with vswhere; `vs2026_install` overrides it.
 
 ```powershell
-.\verify.cmd
-node .\test-youtube.mjs                  # Offline fixture checks, built browser
-node .\test-youtube.mjs --live           # Also plays a public YouTube sample
+.\build-release.cmd
+.\verify-release.cmd
+.\SimpBrowser-Release.cmd
 ```
 
-Build logs are stored in `simpbrowser/logs/`. Run `organize-logs.ps1` to move
-older loose logs; active files are skipped and existing files are never overwritten.
-Browser tests always use `--mute-audio`.
+`build.cmd` builds a component Debug browser in out/SimpBrowser.
+`build-youtube.cmd` incrementally builds and tests that development browser.
+Release uses out/Release. Close browsers from that output directory before building.
 
-Reports and test profiles are written under `simpbrowser/test-results`.
-Logs, exit-code files, profiles, diagnostics exports, local configuration, and
-generated output are ignored. The Chromium checkout's existing rules ignore
-`out/`; binaries, cookies, login data, and raw test reports are not versioned.
+## Ubuntu / Linux x86-64
 
-Verified 2026-11-14: 182 URL unit tests; 34 browser feature checks;
-actual 1920×1080 playback. Portable helpers preserve the same browser checks.
-Release configuration has been validated; a full release build has not been
-verified as part of these results.
+Use Chromium's [Linux setup](../docs/linux/build_instructions.md): a separate
+Linux gclient checkout of this tag and its pinned dependencies, depot_tools,
+`build/install-build-deps.sh`, `gclient runhooks`, and Node.js 24+.
+Use a Linux filesystem, at least 100 GB free space, and preferably 16+ GB RAM.
+Do not sync Linux dependencies into a Windows checkout.
+
+```bash
+export SIMPBROWSER_DEPOT_TOOLS=/absolute/path/to/depot_tools
+export SIMPBROWSER_JOBS=4
+bash simpbrowser/build-release-linux.sh
+bash simpbrowser/verify-linux.sh
+python3 simpbrowser/package-linux.py
+```
+
+Release outputs to out/ReleaseLinux. The verified archive and SHA-256 checksum are
+written to simpbrowser/dist. Extract it and run `./SimpBrowser.sh` as a regular
+user. The profile defaults to `${XDG_CONFIG_HOME:-$HOME/.config}/simpbrowser`;
+`SIMPBROWSER_PROFILE` can override it. Keep all packaged runtime files together.
+The scripts retain Chromium's sandbox; they never add `--no-sandbox`.
+
+## Verification and release scope
+
+All browser tests use `--mute-audio` and disposable profiles. Shared Node tests
+select the platform binary and kill only their own process group on Linux.
+`--release` selects the release build; `--build-dir=NAME` overrides the output name.
+
+Windows module v6: 44 feature checks and 5 smoke checks passed on 2026-11-25.
+The reported video/profile also passed an actual ad skip followed by sustained
+1920×1080 playback, with request/data blocking disabled. Linux artifacts must pass
+the same suite before packaging; this source tag alone does not claim Linux validation.
+
+Logs, raw test reports, profiles, local configuration and build products are
+ignored. Publish only the versioned runtime archive, checksum and source tag;
+never upload cookies, user profiles or diagnostic capture directories.

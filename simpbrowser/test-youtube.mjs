@@ -7,17 +7,22 @@ import assert from 'node:assert/strict';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const injected = process.argv.includes('--inject-script');
 const live = process.argv.includes('--live');
-const directory = path.join(root, 'simpbrowser/test-results', injected ? 'youtube-injected' : 'youtube-native');
+const release = process.argv.includes('--release');
+const build = process.argv.find(arg => arg.startsWith('--build-dir='))?.slice(12) ||
+  (release ? (process.platform === 'win32' ? 'Release' : 'ReleaseLinux') : 'SimpBrowser');
+const executable = process.platform === 'win32' ? 'chrome.exe' : 'chrome';
+const liveUrl = process.argv.find(arg=>arg.startsWith('--video-url='))?.slice(12) || 'https://www.youtube.com/watch?v=aqz-KE-bpKQ';
+const directory = path.join(root, 'simpbrowser/test-results', (injected ? 'youtube-injected' : 'youtube-native') + (release ? '-release' : ''));
 const profile = path.join(directory, `profile-${Date.now()}`);
 await mkdir(profile, { recursive: true });
 const result = { startedAt: new Date().toISOString(), injected, checks: [] };
 let socket;
 let stderr = '';
-const browser = spawn(path.join(root, 'out/SimpBrowser/chrome.exe'), [
+const browser = spawn(path.join(root, `out/${build}/${executable}`), [
   '--headless', '--mute-audio', '--remote-debugging-port=0', '--remote-debugging-address=127.0.0.1',
   `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check',
   '--autoplay-policy=no-user-gesture-required', 'about:blank',
-], { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
+], { windowsHide: true, detached: process.platform !== 'win32', stdio: ['ignore', 'ignore', 'pipe'] });
 let spawnError;
 browser.on('error', error => { spawnError = error; });
 browser.stderr.on('data', data => { stderr += data; });
@@ -78,7 +83,7 @@ try {
   });
   const evaluate = async expression => {
     const data = await call('Runtime.evaluate', { expression, returnByValue: true,
-      awaitPromise: true, userGesture: true });
+      awaitPromise: true, userGesture: false });
     if (data.exceptionDetails) throw new Error(JSON.stringify(data.exceptionDetails));
     return data.result.value;
   };
@@ -127,8 +132,142 @@ try {
   await navigate(fixtureUrl);
   assert.equal(await evaluate('window.beforePage'), true);
   passed('installed-before-page-scripts');
-  assert.equal((await evaluate(status)).version, 3);
-  passed('ad-module-version-3-installed');
+  assert.equal((await evaluate(status)).version, 6);
+  assert.equal((await evaluate(status)).nativeSkip, true);
+  assert.equal(await evaluate(`typeof window.simpbrowserNativeClick`), 'undefined');
+  passed('ad-module-version-6-installed-with-private-native-activation');
+  const defaults = await evaluate(status);
+  assert.equal(defaults.ads, false);
+  assert.equal(defaults.autoSkip, true);
+  assert.equal(defaults.muteAds, false);
+  assert.equal(defaults.forceSeek, false);
+  assert.ok((await evaluate('window.ytInitialPlayerResponse')).playerAds);
+  const allowed = await evaluate(`fetch('/youtubei/v1/player').then(r=>r.json())`);
+  assert.ok(allowed.playerAds);
+  await evaluate(`fetch('https://googleads.g.doubleclick.net/pagead/default-allowed')`);
+  assert.equal(interceptedAds, 1);
+  assert.equal(await evaluate(`['fetch'].every(name=>Function.prototype.toString.call(window[name]).includes('[native code]')) && Function.prototype.toString.call(XMLHttpRequest.prototype.open).includes('[native code]') && Function.prototype.toString.call(navigator.sendBeacon).includes('[native code]')`), true);
+  passed('default-off-blocking-preserves-ad-data-and-native-network-apis');
+  await waitFor(`!!document.querySelector('#simpbrowser-youtube-settings')`, 'option controls');
+  const option = async (name, value) => {
+    await evaluate(`(()=>{const input=document.querySelector('#simpbrowser-youtube-settings').shadowRoot.querySelector('[data-option="${name}"]');input.checked=${value};input.dispatchEvent(new Event('change'))})()`);
+    assert.equal((await evaluate(status))[name], value);
+  };
+  await evaluate(`(()=>{const p=document.querySelector('#movie_player'),b=document.createElement('button');b.id='optional-skip';b.className='ytp-ad-skip-button-modern';b.textContent='Skip ad';b.disabled=true;b.onclick=()=>{window.skipClicks++;p.classList.remove('ad-showing');b.remove()};p.append(b);p.classList.add('ad-showing')})()`);
+  await sleep(700);
+  assert.equal(await evaluate('window.skipClicks'), 0);
+  assert.equal(await evaluate('window.testTime'), 10);
+  assert.equal(await evaluate('document.querySelector("video").muted'), false);
+  await evaluate(`const b=document.querySelector('#optional-skip');b.disabled=false;b.setAttribute('aria-disabled','true')`);
+  await sleep(700);
+  assert.equal(await evaluate('window.skipClicks'), 0);
+  await option('autoSkip', false);
+  await evaluate(`document.querySelector('#optional-skip').removeAttribute('aria-disabled')`);
+  await sleep(700);
+  assert.equal(await evaluate('window.skipClicks'), 0);
+  await evaluate(`document.querySelector('#optional-skip').style.display='none'`);
+  await option('autoSkip', true);
+  await sleep(700);
+  assert.equal(await evaluate('window.skipClicks'), 0);
+  await evaluate(`document.querySelector('#optional-skip').style.display='inline-block'`);
+  await waitFor('window.skipClicks === 1', 'enabled official skip clicked');
+  assert.equal(await evaluate('window.testTime'), 10);
+  passed('auto-skip-respects-disabled-button-and-option-without-muting-or-seeking');
+  await evaluate(`(()=>{window.originalRandom=Math.random;window.randomValue=0.75;window.randomCalls=0;window.delayedClicks=0;window.delayStarted=performance.now();Math.random=()=>{window.randomCalls++;return window.randomValue};window.makeDelayButton=()=>{const b=document.createElement('button');b.id='delay-skip';b.className='ytp-ad-skip-button-modern';b.textContent='Skip';b.onclick=()=>{window.delayedClicks++;window.delayClicked=performance.now()};document.querySelector('#movie_player').append(b)};window.makeDelayButton()})()`);
+  await waitFor('window.randomCalls === 1', 'one random delay selected');
+  await sleep(450);
+  assert.equal(await evaluate('window.delayedClicks'), 0);
+  assert.equal(await evaluate('window.randomCalls'), 1);
+  await waitFor('window.delayedClicks === 1', 'randomly delayed click');
+  assert.ok(await evaluate('window.delayClicked-window.delayStarted >= 900'));
+  await sleep(1400);
+  assert.equal(await evaluate('window.delayedClicks'), 1);
+  assert.equal(await evaluate('window.randomCalls'), 1);
+  await evaluate(`document.querySelector('#delay-skip').remove();window.randomValue=0.25;window.makeDelayButton()`);
+  await waitFor('window.randomCalls === 2', 'new delay selected for next button');
+  await option('autoSkip', false);
+  await sleep(1400);
+  assert.equal(await evaluate('window.delayedClicks'), 1);
+  await evaluate(`window.randomValue=0.75`);
+  await option('autoSkip', true);
+  await waitFor('window.randomCalls === 3', 'delay selected after re-enable');
+  await evaluate(`document.querySelector('#delay-skip').disabled=true`);
+  await sleep(1400);
+  assert.equal(await evaluate('window.delayedClicks'), 1);
+  await evaluate(`document.querySelector('#delay-skip').remove();Math.random=window.originalRandom`);
+  passed('random-delay-sampled-once-and-canceled-on-option-or-button-disable');
+  const variants = [
+    '<button class="ytp-skip-ad-button-modern">Skip</button>',
+    '<div class="ytp-ad-skip-button-slot"><button>Skip</button></div>',
+    '<div class="ytp-ad-skip-button-modern"><button>Skip</button></div>',
+    '<div class="ytp-ad-module"><button aria-label="광고 건너뛰기">건너뛰기</button></div>',
+  ];
+  for (const markup of variants) {
+    await evaluate(`(()=>{window.variantClicks=0;const box=document.createElement('div');box.id='variant-box';box.innerHTML=${JSON.stringify(markup)};box.querySelector('button').onclick=()=>{window.variantClicks++;box.remove()};document.querySelector('#movie_player').append(box)})()`);
+    await waitFor('window.variantClicks === 1', 'official skip button variant');
+  }
+  passed('modern-slot-wrapped-and-ad-scoped-label-buttons-clicked');
+  await evaluate(`(()=>{window.variantClicks=0;const b=document.createElement('button');b.id='aria-skip';b.className='ytp-skip-ad-button-modern';b.textContent='Skip';b.setAttribute('aria-hidden','true');b.onclick=()=>{window.variantClicks++;b.remove()};document.querySelector('#movie_player').append(b)})()`);
+  await sleep(1500);
+  assert.equal(await evaluate('window.variantClicks'), 0);
+  await evaluate(`document.querySelector('#aria-skip').removeAttribute('aria-hidden')`);
+  await waitFor('window.variantClicks === 1', 'aria-hidden button becomes available');
+  await evaluate(`(()=>{window.variantClicks=0;const b=document.createElement('button');b.id='ordinary-skip';b.textContent='Skip';b.onclick=()=>window.variantClicks++;document.querySelector('#movie_player').append(b)})()`);
+  await sleep(1500);
+  assert.equal(await evaluate('window.variantClicks'), 0);
+  await evaluate(`document.querySelector('#ordinary-skip').remove()`);
+  passed('hidden-ad-buttons-and-unrelated-skip-controls-not-clicked');
+  await evaluate(`window.dispatchEvent(new Event('yt-navigate-start'));(()=>{window.variantClicks=0;const b=document.createElement('button');b.className='ytp-skip-ad-button-modern';b.textContent='Skip';b.onclick=()=>{window.variantClicks++;b.remove()};document.querySelector('#movie_player').append(b)})()`);
+  await waitFor('window.variantClicks === 1', 'skip without navigation finish event');
+  passed('missing-navigation-finish-does-not-disable-auto-skip');
+  await evaluate(`(()=>{window.ignoredUntrusted=0;window.trustedResult=null;window.focusBefore=document.activeElement;const b=document.createElement('button');b.className='ytp-skip-ad-button';b.textContent='건너뛰기';b.addEventListener('click',e=>{if(!e.isTrusted){window.ignoredUntrusted++;return}window.trustedResult={trusted:e.isTrusted,active:navigator.userActivation.isActive,focusUnchanged:document.activeElement===window.focusBefore};b.remove()});document.querySelector('#movie_player').append(b);b.click()})()`);
+  assert.equal(await evaluate('window.ignoredUntrusted'), 1);
+  await waitFor('!!window.trustedResult', 'native activation accepted by trusted-only handler');
+  assert.deepEqual(await evaluate('window.trustedResult'), {trusted:true,active:false,focusUnchanged:true});
+  assert.equal(await evaluate('window.testTime'), 10);
+  passed('trusted-only-skip-handler-accepts-native-click-without-user-activation-or-focus-change');
+
+
+
+  await evaluate(`window.testTime=0;window.testDuration=30;document.querySelector('#movie_player').classList.add('ad-showing')`);
+  await sleep(700);
+  assert.equal(await evaluate('window.testTime'), 0);
+  await option('muteAds', true);
+  await waitFor('document.querySelector("video").muted', 'optional ad mute');
+  assert.equal(await evaluate('window.testTime'), 0);
+  await option('muteAds', false);
+  assert.equal(await evaluate('document.querySelector("video").muted'), false);
+  await evaluate(`document.querySelector('video').muted=true`);
+  await option('muteAds', true);
+  await option('muteAds', false);
+  assert.equal(await evaluate('document.querySelector("video").muted'), true);
+  await evaluate(`document.querySelector('video').muted=false`);
+  await option('forceSeek', true);
+  await waitFor('window.testTime === 30', 'force seek explicitly enabled');
+  await option('forceSeek', false);
+  await evaluate(`window.testTime=0`);
+  await sleep(700);
+  assert.equal(await evaluate('window.testTime'), 0);
+  await evaluate(`document.querySelector('#movie_player').classList.remove('ad-showing')`);
+  passed('non-skippable-ad-waits-unless-force-enabled-and-mute-option-independent');
+  await option('autoSkip', false);
+  await navigate(fixtureUrl+'?options=1');
+  assert.equal((await evaluate(status)).autoSkip, false);
+  assert.equal((await evaluate(status)).ads, false);
+  passed('independent-options-persist-after-reload');
+  await evaluate(`localStorage.setItem('simpbrowser.youtube.settings.v1',JSON.stringify({ads:true,quality:'hd720',showControls:true}))`);
+  await navigate(fixtureUrl+'?legacy=1');
+  const migrated = await evaluate(status);
+  assert.equal(migrated.ads, false);
+  assert.equal(migrated.forceSeek, false);
+  assert.equal(migrated.muteAds, false);
+  assert.equal(migrated.autoSkip, true);
+  assert.equal(migrated.quality, 'hd720');
+  assert.equal(migrated.showControls, true);
+  passed('legacy-settings-migrate-with-blocking-and-force-actions-off');
+  await evaluate(`localStorage.setItem('simpbrowser.youtube.settings.v1',JSON.stringify({adOptionsVersion:1,ads:true,autoSkip:true,muteAds:true,forceSeek:true,quality:'hd1080'}))`);
+  interceptedAds = 0;
+  await navigate(fixtureUrl);
   await waitFor('window.actualQuality === "hd1080"', '1080p default');
   const initial = await evaluate('window.ytInitialPlayerResponse');
   assert.equal(initial.videoDetails.videoId, 'fixture');
@@ -261,7 +400,7 @@ try {
   await waitFor(`${status}?.quality === 'hd720' && document.querySelector('#simpbrowser-youtube-settings')?.shadowRoot.querySelector('select')?.value === 'hd720' && window.actualQuality === 'hd720'`, 'quality persisted after navigation');
   passed('quality-persists-after-reload');
   await evaluate(`const s=document.querySelector('#simpbrowser-youtube-settings').shadowRoot;const a=s.querySelector('input');a.checked=false;a.dispatchEvent(new Event('change'))`);
-  await waitFor(`${status}?.ads === false && !!window.ytInitialPlayerResponse?.playerAds`, 'disable ads after reload');
+  await waitFor(`${status}?.ads === false && !!window.ytInitialPlayerResponse?.playerAds && document.readyState === 'complete' && !!document.querySelector('#simpbrowser-youtube-settings')?.shadowRoot`, 'disable ads after reload');
   assert.notEqual(await evaluate('getComputedStyle(document.querySelector("ytd-ad-slot-renderer")).display'), 'none');
   await evaluate(`fetch('https://googleads.g.doubleclick.net/pagead/adview').then(r=>r.text())`);
   assert.equal(interceptedAds, 1);
@@ -314,16 +453,19 @@ try {
     passed('simpbrowser-brand', await evaluate(`document.querySelector('tr .label').textContent.trim()`));
   }
   if (live) {
-    await call('Page.navigate', { url: 'https://www.youtube.com/watch?v=aqz-KE-bpKQ' });
+    await call('Page.navigate', { url: liveUrl });
     await waitFor(`!!document.querySelector('video') && !!window[Symbol.for('simpbrowser.youtube.v1')]`, 'live YouTube player', 90000);
     await evaluate(`document.querySelector('video').muted=true; document.querySelector('video').play().catch(()=>{})`);
     await waitFor(`document.querySelector('video')?.currentTime > 2 && document.querySelector('video')?.videoHeight > 0 && !document.querySelector('#movie_player')?.classList.contains('ad-showing')`, 'live YouTube playback', 90000);
+    const playbackStart = await evaluate(`document.querySelector('video').currentTime`);
     await sleep(10000);
-    result.live = await evaluate(`({status:${status},video:{time:document.querySelector('video').currentTime,width:document.querySelector('video').videoWidth,height:document.querySelector('video').videoHeight,paused:document.querySelector('video').paused},quality:document.querySelector('#movie_player')?.getPlaybackQuality?.(),levels:document.querySelector('#movie_player')?.getAvailableQualityLevels?.(),ad:document.querySelector('#movie_player')?.classList.contains('ad-showing')})`);
+    await waitFor(`(()=>{const height={tiny:144,small:240,medium:360,large:480,hd720:720,hd1080:1080,hd1440:1440,hd2160:2160}[${status}.selectedQuality];return !height || document.querySelector('video')?.videoHeight === height})()`, 'decoded resolution catches up with selected quality', 60000);
+    result.live = await evaluate(`({status:${status},isLive:document.querySelector('#movie_player')?.getVideoData?.()?.isLive,liveNow:window.ytInitialPlayerResponse?.microformat?.playerMicroformatRenderer?.liveBroadcastDetails?.isLiveNow,video:{time:document.querySelector('video').currentTime,width:document.querySelector('video').videoWidth,height:document.querySelector('video').videoHeight,paused:document.querySelector('video').paused},quality:document.querySelector('#movie_player')?.getPlaybackQuality?.(),levels:document.querySelector('#movie_player')?.getAvailableQualityLevels?.(),ad:document.querySelector('#movie_player')?.classList.contains('ad-showing')})`);
     result.diagnostics = await evaluate(`window[Symbol.for('simpbrowser.youtube.v1')].getDiagnostics()`);
     assert.equal(result.live.ad, false);
     assert.ok(result.live.video.time > 2);
     assert.equal(result.live.video.paused, false);
+    assert.ok(result.live.video.time > playbackStart + 1, 'Playback must keep advancing');
     assert.ok(result.live.quality === result.live.status.selectedQuality, JSON.stringify(result.live));
     const expectedHeight = { tiny: 144, small: 240, medium: 360, large: 480,
       hd720: 720, hd1080: 1080, hd1440: 1440, hd2160: 2160 }[result.live.status.selectedQuality];
@@ -342,7 +484,11 @@ try {
   socket?.close();
   browser.stderr.destroy();
   browser.unref();
-  if (browser.pid) {
+  if (browser.pid && process.platform !== 'win32') {
+    try { process.kill(-browser.pid, 'SIGTERM'); }
+    catch (error) { if (error.code !== 'ESRCH') console.error(error.message); }
+  }
+  if (browser.pid && process.platform === 'win32') {
     const cleanup = spawn('taskkill', ['/PID', String(browser.pid), '/T', '/F'],
         { windowsHide: true, stdio: 'ignore' });
     cleanup.on('error', () => {});

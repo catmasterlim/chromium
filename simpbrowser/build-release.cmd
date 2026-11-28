@@ -8,7 +8,7 @@ call "%~dp0build-env.cmd"
 if errorlevel 1 exit /b 1
 cd /d "%SIMPBROWSER_SRC%"
 echo configuring > "%~dp0release-build.exitcode"
-call gn gen out\Release --fail-on-unused-args --args="is_debug=false is_component_build=false is_official_build=false symbol_level=0 blink_symbol_level=0 v8_symbol_level=0 dcheck_always_on=false target_cpu=\"x64\"" > "%~dp0logs\release-configure.log" 2>&1
+call gn gen out\Release --fail-on-unused-args --args="proprietary_codecs=true ffmpeg_branding=\"Chrome\" is_debug=false is_component_build=false is_official_build=false symbol_level=0 blink_symbol_level=0 v8_symbol_level=0 dcheck_always_on=false target_cpu=\"x64\"" > "%~dp0logs\release-configure.log" 2>&1
 if errorlevel 1 goto failed
 if "%~1"=="--configure-only" (
   echo configured > "%~dp0release-build.exitcode"

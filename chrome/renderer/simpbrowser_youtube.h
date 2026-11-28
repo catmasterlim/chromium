@@ -11,7 +11,8 @@ namespace blink {
 class WebLocalFrame;
 }
 
-// Installs an unprivileged bundled page script only on HTTPS YouTube frames.
+// Installs the bundled module only on HTTPS YouTube frames, with a private
+// callback restricted to native activation of official skip controls.
 void InstallSimpBrowserYouTube(blink::WebLocalFrame* frame);
 
 // Checks known ad destinations only after the page module opts this frame in.

@@ -2,8 +2,9 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-// Runs at document start in the page's ordinary world: no browser privileges,
-// extension APIs, remote scripts, cookies, or external filter downloads.
+// Runs at document start in the page's ordinary world. The embedder supplies
+// a private native callback restricted to official skip controls. No extension
+// APIs, remote scripts, cookies, or external filter downloads are used.
 (() => {
   'use strict';
   const host = location.hostname;
@@ -12,7 +13,7 @@
           domain => host === domain || host.endsWith('.' + domain))) return;
   const key = Symbol.for('simpbrowser.youtube.v1');
   if (window[key]) return;
-  const moduleVersion = 3;
+  const moduleVersion = 6;
 
   const storageKey = 'simpbrowser.youtube.settings.v1';
   const qualities = [
@@ -24,11 +25,18 @@
     ['highres', '최고 화질', 4320],
   ];
   const heights = new Map(qualities.map(([id, , height]) => [id, height]));
-  let settings = { quality: 'hd1080', ads: true, showControls: false, diagnostics: true };
+  let settings = { quality: 'hd1080', ads: false, autoSkip: true, muteAds: false,
+    forceSeek: false, adOptionsVersion: 1, showControls: false, diagnostics: true };
   try {
     const saved = JSON.parse(localStorage.getItem(storageKey));
     if (saved && heights.has(saved.quality)) settings.quality = saved.quality;
-    if (saved && typeof saved.ads === 'boolean') settings.ads = saved.ads;
+    // Older profiles bundled blocking, seeking and muting under one switch.
+    // Keep their quality/UI preferences, but require opting into those actions.
+    if (saved?.adOptionsVersion === 1) {
+      for (const name of ['ads', 'autoSkip', 'muteAds', 'forceSeek']) {
+        if (typeof saved[name] === 'boolean') settings[name] = saved[name];
+      }
+    }
     if (saved && typeof saved.showControls === 'boolean') {
       settings.showControls = saved.showControls;
     }
@@ -90,7 +98,8 @@
   function diagnostics() {
     return { version: 1, scope: 'youtube-ad-diagnostics', enabled: settings.diagnostics,
       moduleVersion,
-      settings: { ads: settings.ads, quality: settings.quality },
+      settings: { ads: settings.ads, autoSkip: settings.autoSkip, muteAds: settings.muteAds,
+        forceSeek: settings.forceSeek, quality: settings.quality },
       counters: { ...stats }, events: events.map(event => ({ ...event })) };
   }
   function clearDiagnostics() {
@@ -101,6 +110,10 @@
   function syncPolicy() {
     const root = document.documentElement;
     if (!root) return;
+    const skipPolicy = settings.autoSkip ? 'on' : 'off';
+    if (root.getAttribute('data-simpbrowser-auto-skip') !== skipPolicy) {
+      root.setAttribute('data-simpbrowser-auto-skip', skipPolicy);
+    }
     const policy = settings.ads ? 'on' : 'off';
     if (root.getAttribute('data-simpbrowser-ad-policy') !== policy) {
       root.setAttribute('data-simpbrowser-ad-policy', policy);
@@ -119,12 +132,15 @@
   let lastQualityAttempt = -Infinity;
   let lastAdAction = 0;
   let adPlayback;
+  let pendingSkip;
+  let clickedSkipButton;
   let lastServerCheck = -Infinity;
   let serverAd = false;
   let scheduled = false;
   let ui;
   let sheet;
-  const status = () => ({ version: moduleVersion, ...settings, selectedQuality,
+  const status = () => ({ version: moduleVersion, nativeSkip: typeof simpbrowserNativeClick === 'function',
+    ...settings, selectedQuality,
     currentQuality, ...stats });
   Object.defineProperty(window, key, {
     value: Object.freeze({ getStatus: status, getDiagnostics: diagnostics }), configurable: false,
@@ -203,106 +219,109 @@
     }
   }
 
-  // The initial player response is assigned by YouTube's inline bootstrap.
-  const initialName = 'ytInitialPlayerResponse';
-  try {
-    let initial = cleanPlayer(window[initialName]);
-    const descriptor = Object.getOwnPropertyDescriptor(window, initialName);
-    if (!descriptor || (descriptor.configurable && !descriptor.get && !descriptor.set)) {
-      Object.defineProperty(window, initialName, {
-        configurable: true, enumerable: true,
-        get: () => initial,
-        set: value => { initial = cleanPlayer(value); },
-      });
-    }
-  } catch {}
-
-  // Legacy bootstrap configurations can carry a separate encoded response.
-  function cleanConfig(value) {
-    const args = value?.config?.args;
-    if (settings.ads && args && typeof args === 'object') {
-      if (typeof args.player_response === 'string') args.player_response = cleanText(args.player_response);
-      cleanPlayer(args.raw_player_response);
-    }
-    return value;
-  }
-  try {
-    let config = cleanConfig(window.ytplayer);
-    const descriptor = Object.getOwnPropertyDescriptor(window, 'ytplayer');
-    if (!descriptor || (descriptor.configurable && !descriptor.get && !descriptor.set)) {
-      Object.defineProperty(window, 'ytplayer', { configurable: true, enumerable: true,
-        get: () => config, set: value => { config = cleanConfig(value); } });
-    }
-  } catch {}
-
-  const nativeFetch = window.fetch;
-  if (typeof nativeFetch === 'function') {
-    window.fetch = async function(input, init) {
-      if (!settings.ads) return Reflect.apply(nativeFetch, this, arguments);
-      if (isAdUrl(input)) {
-        const signal = init?.signal || (input instanceof Request ? input.signal : null);
-        if (signal?.aborted) throw signal.reason || new DOMException('Aborted', 'AbortError');
-        stats.blockedRequests++;
-        record('request_blocked', 1, 'fetch');
-        return new Response(null, { status: 204, statusText: 'No Content' });
-      }
-      const response = await Reflect.apply(nativeFetch, this, arguments);
-      if (!isPlayerUrl(input) || !response.ok) return response;
-      try {
-        const original = await response.clone().text();
-        const cleaned = cleanText(original);
-        if (cleaned === original) return response;
-        const headers = new Headers(response.headers);
-        headers.delete('content-length');
-        headers.delete('content-encoding');
-        const result = new Response(cleaned, {
-          status: response.status, statusText: response.statusText, headers,
+  // Leave networking and bootstrap APIs untouched in automatic-click mode.
+  if (settings.ads) {
+    // The initial player response is assigned by YouTube's inline bootstrap.
+    const initialName = 'ytInitialPlayerResponse';
+    try {
+      let initial = cleanPlayer(window[initialName]);
+      const descriptor = Object.getOwnPropertyDescriptor(window, initialName);
+      if (!descriptor || (descriptor.configurable && !descriptor.get && !descriptor.set)) {
+        Object.defineProperty(window, initialName, {
+          configurable: true, enumerable: true,
+          get: () => initial,
+          set: value => { initial = cleanPlayer(value); },
         });
-        for (const name of ['url', 'redirected', 'type']) {
-          Object.defineProperty(result, name, { value: response[name] });
-        }
-        return result;
-      } catch { return response; }
-    };
-  }
+      }
+    } catch {}
 
-  // Preserve native XHR events and synchronous/asynchronous behavior. Blocked
-  // advertising requests resolve locally to {} instead of contacting a server.
-  const xhr = XMLHttpRequest.prototype;
-  const nativeOpen = xhr.open;
-  xhr.open = function(method, url, ...rest) {
-    if (settings.ads && isAdUrl(url)) {
-      stats.blockedRequests++;
-      record('request_blocked', 1, 'xhr');
-      return nativeOpen.call(this, 'GET', 'data:application/json,%7B%7D',
-          rest.length ? rest[0] : true);
+    // Legacy bootstrap configurations can carry a separate encoded response.
+    function cleanConfig(value) {
+      const args = value?.config?.args;
+      if (settings.ads && args && typeof args === 'object') {
+        if (typeof args.player_response === 'string') args.player_response = cleanText(args.player_response);
+        cleanPlayer(args.raw_player_response);
+      }
+      return value;
     }
-    return nativeOpen.call(this, method, url, ...rest);
-  };
-  const nativeBeacon = navigator.sendBeacon;
-  if (typeof nativeBeacon === 'function') {
-    navigator.sendBeacon = function(url, data) {
+    try {
+      let config = cleanConfig(window.ytplayer);
+      const descriptor = Object.getOwnPropertyDescriptor(window, 'ytplayer');
+      if (!descriptor || (descriptor.configurable && !descriptor.get && !descriptor.set)) {
+        Object.defineProperty(window, 'ytplayer', { configurable: true, enumerable: true,
+          get: () => config, set: value => { config = cleanConfig(value); } });
+      }
+    } catch {}
+
+    const nativeFetch = window.fetch;
+    if (typeof nativeFetch === 'function') {
+      window.fetch = async function(input, init) {
+        if (!settings.ads) return Reflect.apply(nativeFetch, this, arguments);
+        if (isAdUrl(input)) {
+          const signal = init?.signal || (input instanceof Request ? input.signal : null);
+          if (signal?.aborted) throw signal.reason || new DOMException('Aborted', 'AbortError');
+          stats.blockedRequests++;
+          record('request_blocked', 1, 'fetch');
+          return new Response(null, { status: 204, statusText: 'No Content' });
+        }
+        const response = await Reflect.apply(nativeFetch, this, arguments);
+        if (!isPlayerUrl(input) || !response.ok) return response;
+        try {
+          const original = await response.clone().text();
+          const cleaned = cleanText(original);
+          if (cleaned === original) return response;
+          const headers = new Headers(response.headers);
+          headers.delete('content-length');
+          headers.delete('content-encoding');
+          const result = new Response(cleaned, {
+            status: response.status, statusText: response.statusText, headers,
+          });
+          for (const name of ['url', 'redirected', 'type']) {
+            Object.defineProperty(result, name, { value: response[name] });
+          }
+          return result;
+        } catch { return response; }
+      };
+    }
+
+    // Preserve native XHR events and synchronous/asynchronous behavior. Blocked
+    // advertising requests resolve locally to {} instead of contacting a server.
+    const xhr = XMLHttpRequest.prototype;
+    const nativeOpen = xhr.open;
+    xhr.open = function(method, url, ...rest) {
       if (settings.ads && isAdUrl(url)) {
         stats.blockedRequests++;
-        record('request_blocked', 1, 'beacon');
-        return true;
+        record('request_blocked', 1, 'xhr');
+        return nativeOpen.call(this, 'GET', 'data:application/json,%7B%7D',
+            rest.length ? rest[0] : true);
       }
-      return Reflect.apply(nativeBeacon, this, arguments);
+      return nativeOpen.call(this, method, url, ...rest);
     };
-  }
-  for (const name of ['response', 'responseText']) {
-    const descriptor = Object.getOwnPropertyDescriptor(xhr, name);
-    if (!descriptor?.get || !descriptor.configurable) continue;
-    Object.defineProperty(xhr, name, {
-      ...descriptor,
-      get() {
-        const value = descriptor.get.call(this);
-        if (!settings.ads || this.readyState !== 4 || !isPlayerUrl(this.responseURL)) {
-          return value;
+    const nativeBeacon = navigator.sendBeacon;
+    if (typeof nativeBeacon === 'function') {
+      navigator.sendBeacon = function(url, data) {
+        if (settings.ads && isAdUrl(url)) {
+          stats.blockedRequests++;
+          record('request_blocked', 1, 'beacon');
+          return true;
         }
-        return typeof value === 'string' ? cleanText(value) : cleanPlayer(value);
-      },
-    });
+        return Reflect.apply(nativeBeacon, this, arguments);
+      };
+    }
+    for (const name of ['response', 'responseText']) {
+      const descriptor = Object.getOwnPropertyDescriptor(xhr, name);
+      if (!descriptor?.get || !descriptor.configurable) continue;
+      Object.defineProperty(xhr, name, {
+        ...descriptor,
+        get() {
+          const value = descriptor.get.call(this);
+          if (!settings.ads || this.readyState !== 4 || !isPlayerUrl(this.responseURL)) {
+            return value;
+          }
+          return typeof value === 'string' ? cleanText(value) : cleanPlayer(value);
+        },
+      });
+    }
   }
 
   const adCss = `
@@ -350,8 +369,29 @@
     try { return player?.getStatsForNerds?.()?.debug_info?.startsWith('SSAP, AD') === true; }
     catch { return false; }
   }
+  function availableSkipButton(player) {
+    const selectors = [
+      '.ytp-skip-ad-button', '.ytp-skip-ad-button-modern',
+      '.ytp-ad-skip-button', '.ytp-ad-skip-button-modern',
+      '.ytp-ad-skip-button-slot button', '.ytp-ad-skip-button-container button',
+    ].join(',');
+    const candidates = [...player.querySelectorAll(selectors)].map(node =>
+      node.matches('button, [role="button"]') ? node :
+          node.querySelector('button, [role="button"]') || node);
+    // Limit label fallback to the player's advertising UI, never ordinary controls.
+    for (const node of player.querySelectorAll('.ytp-ad-module button, .ytp-ad-module [role="button"]')) {
+      const label = (node.getAttribute('aria-label') || node.textContent || '').trim();
+      if (/^(?:skip(?:\s+ads?)?|(?:광고\s*)?건너뛰기)$/i.test(label)) candidates.push(node);
+    }
+    return candidates.find(button => !button.disabled &&
+        !button.closest('[aria-disabled="true"], [aria-hidden="true"], [hidden], [inert]') &&
+        button.getClientRects().length && getComputedStyle(button).visibility === 'visible' &&
+        (typeof button.checkVisibility !== 'function' ||
+         button.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })));
+  }
   function adActive(player) {
     if (!player) return false;
+    if (availableSkipButton(player)) return true;
     if (player.classList.contains('ad-showing') || player.classList.contains('ad-interrupting')) return true;
     if (performance.now() - lastServerCheck >= 1000) {
       lastServerCheck = performance.now();
@@ -364,23 +404,59 @@
     if (adPlayback.video.muted) adPlayback.video.muted = adPlayback.muted;
     adPlayback = null;
   }
+  function cancelPendingSkip() {
+    if (pendingSkip) clearTimeout(pendingSkip.timer);
+    pendingSkip = null;
+  }
+  function queueSkip(player, button) {
+    if (clickedSkipButton === button || pendingSkip?.button === button) return;
+    cancelPendingSkip();
+    const delay = Math.floor(Math.random() * 1301);
+    const job = { player, button, timer: 0 };
+    pendingSkip = job;
+    job.timer = setTimeout(() => {
+      if (pendingSkip !== job) return;
+      pendingSkip = null;
+      const current = document.querySelector('#movie_player, #player-container .html5-video-player');
+      if (!settings.autoSkip || current !== player || !button.isConnected ||
+          availableSkipButton(player) !== button) return;
+      if (typeof simpbrowserNativeClick !== 'function' || !simpbrowserNativeClick(button)) return;
+      clickedSkipButton = button;
+      lastAdAction = performance.now();
+      stats.skippedAds++;
+      record('ad_skipped', 1, 'button');
+      if (!adActive(player)) restoreAdPlayback();
+      tick();
+    }, delay);
+  }
   function skipAd(player, active) {
-    if (!settings.ads || !player || !active) { restoreAdPlayback(); return; }
+    const available = player && active ? availableSkipButton(player) : null;
+    if (!settings.autoSkip || !available || pendingSkip?.player !== player ||
+        pendingSkip?.button !== available) cancelPendingSkip();
+    if (!available) clickedSkipButton = null;
+    if ((!settings.autoSkip && !settings.forceSeek && !settings.muteAds) || !player || !active) {
+      restoreAdPlayback(); return;
+    }
     const classAd = player.classList.contains('ad-showing') || player.classList.contains('ad-interrupting');
+    const skip = availableSkipButton(player);
     // Revalidate the server marker immediately before acting: a cached marker
     // must never cause the following content segment to be skipped.
-    if (!classAd && !readServerAd(player)) {
+    if (!classAd && !skip && !readServerAd(player)) {
       serverAd = false;
       restoreAdPlayback();
       return;
     }
     const video = player.querySelector('video');
-    if (adPlayback && adPlayback.video !== video) restoreAdPlayback();
-    if (video && !adPlayback) {
+    if (adPlayback && (adPlayback.video !== video || !settings.muteAds)) restoreAdPlayback();
+    if (settings.muteAds && video && !adPlayback) {
       adPlayback = { video, muted: video.muted };
       video.muted = true;
     }
-    if (performance.now() - lastAdAction < 350) return;
+    if (settings.autoSkip && skip) {
+      queueSkip(player, skip);
+      return;
+    }
+    if (!settings.forceSeek || performance.now() - lastAdAction < 350) return;
     if (!classAd) {
       try {
         const progress = player.getProgressState?.();
@@ -392,16 +468,6 @@
           record('ad_skipped', 1, 'other');
         }
       } catch {}
-      return;
-    }
-    const skip = player.querySelector(
-        '.ytp-skip-ad-button, .ytp-ad-skip-button-modern, .ytp-ad-skip-button, .ytp-ad-skip-button-container button');
-    if (skip && !skip.disabled && skip.getClientRects().length) {
-      lastAdAction = performance.now();
-      skip.click();
-      stats.skippedAds++;
-      record('ad_skipped', 1, 'button');
-      if (!adActive(player)) restoreAdPlayback();
       return;
     }
     const badge = [...player.querySelectorAll('.ytp-ad-simple-ad-badge, .ytp-ad-duration-remaining, .ytp-ad-preview-container')]
@@ -526,16 +592,37 @@
     const ads = document.createElement('input');
     ads.type = 'checkbox';
     ads.checked = settings.ads;
-    ads.setAttribute('aria-label', '광고 제거');
-    adsLabel.append(ads, document.createTextNode(' 광고 제거 (변경 시 새로고침)'));
+    ads.setAttribute('aria-label', '광고 요청·데이터 차단');
+    adsLabel.append(ads, document.createTextNode(' 광고 요청·데이터 차단 (변경 시 새로고침)'));
     ads.addEventListener('change', () => {
       settings.ads = ads.checked;
       save();
       syncPolicy();
       location.reload();
     });
+    const playbackOptions = [];
+    for (const [name, text] of [
+      ['autoSkip', '공식 건너뛰기 버튼 자동 클릭'],
+      ['muteAds', '광고 재생 중 음소거'],
+      ['forceSeek', '광고 끝으로 강제 이동'],
+    ]) {
+      const label = document.createElement('label');
+      const input = document.createElement('input');
+      input.type = 'checkbox';
+      input.checked = settings[name];
+      input.setAttribute('aria-label', text);
+      input.dataset.option = name;
+      input.addEventListener('change', () => {
+        settings[name] = input.checked;
+        save();
+        if (name === 'muteAds' && !settings.muteAds) restoreAdPlayback();
+        tick();
+      });
+      label.append(input, document.createTextNode(' ' + text));
+      playbackOptions.push(label);
+    }
     const note = document.createElement('p');
-    note.textContent = '선택 화질이 없으면 가능한 하위 화질을 사용합니다. 설정은 이 사이트에 저장됩니다.';
+    note.textContent = '자동 클릭은 활성화된 건너뛰기 버튼을 0~1.3초 무작위 대기 후 누릅니다. 버튼이 없는 광고는 재생됩니다. 강제 이동은 재생에 영향을 줄 수 있습니다. 설정은 이 사이트에 저장됩니다.';
     const state = document.createElement('p');
     state.setAttribute('aria-live', 'polite');
     const button = document.createElement('button');
@@ -601,7 +688,7 @@
     const actions = document.createElement('div');
     actions.className = 'actions';
     actions.append(exportButton, clearRecords);
-    section.append(heading, statistics, label, adsLabel, note, state,
+    section.append(heading, label, adsLabel, ...playbackOptions, note, statistics, state,
         diagnosticLabel, recent, actions, diagnosticNote);
     shadow.append(style, section, button);
     document.body.append(host);
@@ -654,7 +741,7 @@
       if (ad && Date.now() - adStartedAt > 10000) record('ad_still_active');
       skipAd(player, ad);
       if (!ad) enforceQuality(player);
-    } else { restoreAdPlayback(); }
+    } else { cancelPendingSkip(); clickedSkipButton = null; restoreAdPlayback(); }
     if (ui) {
       const label = qualities.find(([id]) => id === settings.quality)?.[1] || '1080p';
       const text = 'SimpBrowser · ' + label;
@@ -673,19 +760,23 @@
     setTimeout(tick, 100);
   }
   new MutationObserver(schedule).observe(document, {
-    childList: true, subtree: true, attributes: true, attributeFilter: ['class'],
+    childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'disabled', 'aria-disabled', 'aria-hidden', 'hidden', 'inert', 'style'],
   });
-  document.addEventListener('yt-navigate-finish', () => {
+  window.addEventListener('yt-navigate-start', cancelPendingSkip, true);
+  window.addEventListener('yt-navigate-finish', () => {
+    cancelPendingSkip();
+    clickedSkipButton = null;
     lastQualityAttempt = -Infinity;
     selectedQuality = '';
     schedule();
-  });
+  }, true);
   document.addEventListener('loadedmetadata', schedule, true);
   document.addEventListener('timeupdate', event => {
-    if (settings.ads && event.target instanceof HTMLVideoElement &&
+    if ((settings.autoSkip || settings.muteAds || settings.forceSeek) &&
+        event.target instanceof HTMLVideoElement &&
         event.target.closest('.ad-showing, .ad-interrupting')) schedule();
   }, true);
-  window.addEventListener('pagehide', persistDiagnostics);
+  window.addEventListener('pagehide', () => { cancelPendingSkip(); persistDiagnostics(); });
   document.addEventListener('error', event => {
     if (settings.ads && event.target instanceof HTMLImageElement &&
         (isAdUrl(event.target.currentSrc) || isAdUrl(event.target.src))) {
