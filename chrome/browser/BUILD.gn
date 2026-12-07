@@ -1023,6 +1023,8 @@ source_set("core") {
     "intranet_redirect_detector.cc",
     "memory_details.cc",
     "net_benchmarking.cc",
+    "simpbrowser_panel_settings.cc",
+    "simpbrowser_panel_settings.h",
     "platform_util_internal.cc",
     "process_resource_usage.cc",
     "process_singleton_internal.cc",

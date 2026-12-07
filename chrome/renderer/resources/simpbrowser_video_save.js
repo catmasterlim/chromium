@@ -17,7 +17,7 @@
   const isYouTube = ['youtube.com', 'youtube-nocookie.com'].some(
       domain => host === domain || host.endsWith('.' + domain));
   const storageKey = 'simpbrowser.video-save.v1';
-  const settings = { captureVideo: false, mergeAV: true, savePanel: 'closed' };
+  const settings = { captureVideo: false, mergeAV: true, savePanel: 'closed', panelPosition: null };
   function loadSettings(saved) {
     if (!saved || typeof saved !== 'object') return;
     for (const name of ['captureVideo', 'mergeAV']) {
@@ -32,7 +32,34 @@
     else if (isYouTube) loadSettings(JSON.parse(localStorage.getItem('simpbrowser.youtube.settings.v1')));
   } catch {}  // Storage can be unavailable in third-party/private frames.
   function save() {
-    try { localStorage.setItem(storageKey, JSON.stringify(settings)); } catch {}
+    const { panelPosition, ...siteSettings } = settings;
+    try { localStorage.setItem(storageKey, JSON.stringify(siteSettings)); } catch {}
+  }
+  // The panel position is browser-wide (kept in the profile by the browser),
+  // not per site. Without the embedder callback it falls back to this site.
+  const positionKey = 'simpbrowser.video-save.position';
+  function validPosition(value) {
+    return value && Number.isFinite(value.left) && Number.isFinite(value.top) ?
+        { left: Math.max(0, Math.round(value.left)), top: Math.max(0, Math.round(value.top)) } : null;
+  }
+  function readGlobalPosition() {
+    if (typeof simpbrowserPanelPosition === 'function') {
+      try { return validPosition(simpbrowserPanelPosition()); } catch { return null; }
+    }
+    try { return validPosition(JSON.parse(localStorage.getItem(positionKey))); } catch { return null; }
+  }
+  function writeGlobalPosition(position) {
+    if (typeof simpbrowserPanelPosition === 'function') {
+      try {
+        if (position) simpbrowserPanelPosition(position.left, position.top);
+        else simpbrowserPanelPosition(null);
+      } catch {}
+      return;
+    }
+    try {
+      if (position) localStorage.setItem(positionKey, JSON.stringify(position));
+      else localStorage.removeItem(positionKey);
+    } catch {}
   }
   // The YouTube module marks ad playback so ad segments are not captured.
   const adPlaying = () =>
@@ -671,10 +698,39 @@
   }
   // ---- Separate video-save popup with live status ----
   let savePanel;
+  // Positions the panel (null = default corner), clamped to the viewport.
+  // Returns the applied position so a drag end can persist it.
+  function placePanel(position) {
+    const host = savePanel?.host || document.querySelector('#simpbrowser-video-save');
+    if (!host) return position;
+    if (!position) {
+      for (const name of ['left', 'top', 'right', 'bottom']) host.style.removeProperty(name);
+      return null;
+    }
+    if (position !== settings.panelPosition) settings.panelPosition = position;
+    const rect = host.getBoundingClientRect();
+    const width = rect.width || 330;
+    const height = rect.height || 48;
+    const left = Math.round(Math.min(Math.max(0, position.left), Math.max(0, innerWidth - width)));
+    const top = Math.round(Math.min(Math.max(0, position.top), Math.max(0, innerHeight - Math.min(height, 48))));
+    host.style.setProperty('left', `${left}px`, 'important');
+    host.style.setProperty('top', `${top}px`, 'important');
+    host.style.setProperty('bottom', 'auto', 'important');
+    host.style.setProperty('right', 'auto', 'important');
+    return { left, top };
+  }
+  window.addEventListener('resize', () => {
+    if (savePanel && settings.panelPosition) placePanel(settings.panelPosition);
+  });
   function panelVisible() {
     return settings.savePanel !== 'closed' && (hasMedia() || window === window.top);
   }
   function setSavePanel(mode) {
+    // Opening picks up a position moved meanwhile in another tab or site.
+    if (savePanel && settings.savePanel === 'closed' && mode !== 'closed') {
+      settings.panelPosition = readGlobalPosition();
+      placePanel(settings.panelPosition);
+    }
     settings.savePanel = mode;
     save();
     mountSavePanel();
@@ -707,7 +763,9 @@
       .panel { width:330px; max-width:calc(100vw - 36px); max-height:calc(100vh - 120px);
         overflow-y:auto; box-sizing:border-box; background:#14202c; border:1px solid #426579;
         border-radius:14px; box-shadow:0 8px 30px #0007; }
-      header { display:flex; align-items:center; gap:8px; padding:10px 10px 10px 14px; }
+      header { display:flex; align-items:center; gap:8px; padding:10px 10px 10px 14px;
+        cursor:move; touch-action:none; user-select:none; }
+      header.dragging { cursor:grabbing; } header button { cursor:pointer; }
       h2 { flex:1; font-size:15px; margin:0; }
       .icon { width:28px; height:28px; padding:0; border-radius:8px; font-size:15px; line-height:1; }
       button,input { font:inherit; } button { cursor:pointer; padding:7px 11px; background:#172432;
@@ -756,6 +814,37 @@
     close.setAttribute('aria-label', '닫기');
     close.addEventListener('click', () => setSavePanel('closed'));
     header.append(headerDot, title, minimize, close);
+    header.title = '끌어서 이동 · 두 번 클릭하면 원래 위치';
+    // Drag the panel by its header. Pointer capture keeps the drag alive when
+    // the pointer crosses the page's video or iframes.
+    let drag = null;
+    header.addEventListener('pointerdown', event => {
+      if (event.button !== 0 || event.target.closest?.('button')) return;
+      const rect = host.getBoundingClientRect();
+      drag = { id: event.pointerId, dx: event.clientX - rect.left, dy: event.clientY - rect.top };
+      header.setPointerCapture(event.pointerId);
+      header.classList.add('dragging');
+      event.preventDefault();
+    });
+    header.addEventListener('pointermove', event => {
+      if (!drag || event.pointerId !== drag.id) return;
+      placePanel({ left: event.clientX - drag.dx, top: event.clientY - drag.dy });
+    });
+    const endDrag = event => {
+      if (!drag || event.pointerId !== drag.id) return;
+      drag = null;
+      header.classList.remove('dragging');
+      settings.panelPosition = placePanel(settings.panelPosition);
+      writeGlobalPosition(settings.panelPosition);
+    };
+    header.addEventListener('pointerup', endDrag);
+    header.addEventListener('pointercancel', endDrag);
+    header.addEventListener('dblclick', event => {
+      if (event.target.closest?.('button')) return;
+      settings.panelPosition = null;
+      placePanel(null);
+      writeGlobalPosition(null);
+    });
     const summary = document.createElement('div');
     summary.className = 'summary';
     summary.id = 'save-summary';
@@ -863,6 +952,8 @@
       if (event.key === 'Escape') setSavePanel('mini');
     });
     document.body.append(host);
+    settings.panelPosition = readGlobalPosition();
+    placePanel(settings.panelPosition);
     savePanel = { host, body, summary, minimize, headerDot, stateDot, stateText, fill, bar,
       progressPercent, progressTime, valueNodes, buttons, isBusy: () => busy };
     setSavePanel(settings.savePanel);
@@ -978,6 +1069,9 @@
   });
   window.addEventListener('simpbrowser-open-save-panel', () => setSavePanel('open'));
   const status = () => ({ version: moduleVersion, ...settings,
+    globalPosition: typeof simpbrowserPanelPosition === 'function',
+    panelRect: savePanel ? (({ left, top, width, height }) => ({ left, top, width, height }))(
+        savePanel.host.getBoundingClientRect()) : null,
     nativeDownload: typeof simpbrowserNativeDownload === 'function',
     panelMounted: !!savePanel, captureBytes: capture.bytes,
     captureVideoBytes: bestCaptureGroup('video')?.bytes || 0,

@@ -19,6 +19,7 @@
 #include "chrome/browser/headless/headless_mode_util.h"
 #include "chrome/browser/net/net_error_tab_helper.h"
 #include "chrome/browser/net_benchmarking.h"
+#include "chrome/browser/simpbrowser_panel_settings.h"
 #include "chrome/browser/password_manager/chrome_password_manager_client.h"
 #include "chrome/browser/predictors/loading_predictor.h"
 #include "chrome/browser/predictors/loading_predictor_factory.h"
@@ -455,6 +456,15 @@ void ChromeContentBrowserClient::
                  receiver) {
             chrome_browser_net::NetErrorTabHelper::BindNetworkDiagnostics(
                 std::move(receiver), render_frame_host);
+          },
+          &render_frame_host));
+  associated_registry.AddInterface<chrome::mojom::SimpBrowserPanelSettings>(
+      base::BindRepeating(
+          [](content::RenderFrameHost* render_frame_host,
+             mojo::PendingAssociatedReceiver<
+                 chrome::mojom::SimpBrowserPanelSettings> receiver) {
+            simpbrowser::BindPanelSettings(std::move(receiver),
+                                           render_frame_host);
           },
           &render_frame_host));
   associated_registry.AddInterface<chrome::mojom::NetworkEasterEgg>(

@@ -636,6 +636,59 @@ try {
   assert.ok(directPanel.state.includes('원본 파일 저장 가능'), directPanel.state);
   assert.equal(directPanel.direct, true);
   assert.equal(directPanel.capture, false);
+  const mouse = (type, x, y, extra = {}) => call('Input.dispatchMouseEvent',
+      { type, x, y, button: 'left', buttons: type === 'mouseReleased' ? 0 : 1, clickCount: 1, ...extra });
+  const dragPanel = async (dx, dy) => {
+    const head = await evaluate(`(()=>{const r=${genericRoot}.querySelector('header h2').getBoundingClientRect();return {x:r.left+20,y:r.top+r.height/2}})()`);
+    await call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: head.x, y: head.y });
+    await mouse('mousePressed', head.x, head.y);
+    for (let step = 1; step <= 8; step++) {
+      await mouse('mouseMoved', head.x + dx * step / 8, head.y + dy * step / 8);
+    }
+    await mouse('mouseReleased', head.x + dx, head.y + dy);
+  };
+  const before = (await evaluate(saveStatus)).panelRect;
+  await dragPanel(220, 100);
+  const moved = await evaluate(saveStatus);
+  assert.ok(Math.abs(moved.panelRect.left - (before.left + 220)) <= 2, JSON.stringify([before, moved.panelRect]));
+  assert.ok(Math.abs(moved.panelRect.top - (before.top + 100)) <= 2, JSON.stringify([before, moved.panelRect]));
+  assert.equal(moved.globalPosition, true);
+  assert.equal(await evaluate(`JSON.parse(localStorage.getItem('simpbrowser.video-save.v1')).panelPosition`), undefined);
+  assert.deepEqual(moved.panelPosition, { left: Math.round(moved.panelRect.left), top: Math.round(moved.panelRect.top) });
+  await dragPanel(5000, 5000);
+  const clamped = await evaluate(`(()=>{const r=document.querySelector('#simpbrowser-video-save').getBoundingClientRect();return {right:Math.round(r.right),top:r.top,innerWidth,innerHeight}})()`);
+  assert.equal(clamped.right, clamped.innerWidth);
+  assert.ok(clamped.top <= clamped.innerHeight - 40, JSON.stringify(clamped));
+  await dragPanel(-300, -300);
+  const kept = (await evaluate(saveStatus)).panelPosition;
+  // The position is browser-wide: a different site opens the panel at the same place.
+  await navigateTo('https://other-videos.example.test/__simpbrowser_generic', 'Generic video fixture');
+  assert.equal((await evaluate(saveStatus)).savePanel, 'closed');
+  await evaluate(shortcutS);
+  await waitFor(`!!${genericRoot}?.querySelector('#save-direct') && !document.querySelector('#simpbrowser-video-save').hidden`, 'panel on another site');
+  const restored = await evaluate(saveStatus);
+  assert.ok(Math.abs(restored.panelRect.left - kept.left) <= 1 && Math.abs(restored.panelRect.top - kept.top) <= 1, JSON.stringify([kept, restored.panelRect]));
+  await navigateTo(genericUrl, 'Generic video fixture');
+  await waitFor(`!!${genericRoot}?.querySelector('#save-direct')`, 'panel after returning');
+  const titlePoint = await evaluate(`(()=>{const r=${genericRoot}.querySelector('header h2').getBoundingClientRect();return {x:r.left+20,y:r.top+r.height/2}})()`);
+  await mouse('mousePressed', titlePoint.x, titlePoint.y, { clickCount: 1 });
+  await mouse('mouseReleased', titlePoint.x, titlePoint.y, { clickCount: 1 });
+  await mouse('mousePressed', titlePoint.x, titlePoint.y, { clickCount: 2 });
+  await mouse('mouseReleased', titlePoint.x, titlePoint.y, { clickCount: 2 });
+  const reset = await evaluate(saveStatus);
+  assert.equal(reset.panelPosition, null);
+  assert.equal(Math.round(reset.panelRect.left), 18);
+  await navigateTo('https://other-videos.example.test/__simpbrowser_generic', 'Generic video fixture');
+  await waitFor(`!!${genericRoot}?.querySelector('#save-direct')`, 'panel on another site after reset');
+  assert.equal(Math.round((await evaluate(saveStatus)).panelRect.left), 18);
+  await navigateTo(genericUrl, 'Generic video fixture');
+  await waitFor(`!!${genericRoot}?.querySelector('#save-direct')`, 'panel after reset return');
+  const buttonPoint = await evaluate(`(()=>{const r=${genericRoot}.querySelector('#save-minimize').getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2}})()`);
+  await mouse('mousePressed', buttonPoint.x, buttonPoint.y);
+  await mouse('mouseMoved', buttonPoint.x + 80, buttonPoint.y);
+  await mouse('mouseReleased', buttonPoint.x + 80, buttonPoint.y);
+  assert.equal(Math.round((await evaluate(saveStatus)).panelRect.left), 18);
+  passed('save-panel-drags-by-header-clamps-and-keeps-one-global-position', JSON.stringify({ moved: moved.panelPosition, kept }));
   const downloadDirectory = path.join(directory, 'downloads');
   await mkdir(downloadDirectory, { recursive: true });
   try {

@@ -1,0 +1,18 @@
+// Copyright 2026 The SimpBrowser Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+module chrome.mojom;
+
+// Browser-wide UI preferences for SimpBrowser's page panels. Page storage is
+// per site, so values that must follow the user across sites live in the
+// profile instead. Only bounded integers are exchanged; no page data.
+interface SimpBrowserPanelSettings {
+  // Returns the saved top-left position of the video-save panel in CSS
+  // pixels, or has_position = false for the default corner.
+  [Sync]
+  GetSavePanelPosition() => (bool has_position, int32 left, int32 top);
+
+  // Saves (or, with has_position = false, clears) the panel position.
+  SetSavePanelPosition(bool has_position, int32 left, int32 top);
+};
