@@ -250,7 +250,8 @@
   const ebml = { header: 0x1a45dfa3, segment: 0x18538067, info: 0x1549a966,
     tracks: 0x1654ae6b, cluster: 0x1f43b675, trackEntry: 0xae, trackNumber: 0xd7,
     codecId: 0x86, codecPrivate: 0x63a2, timecode: 0xe7, simpleBlock: 0xa3,
-    blockGroup: 0xa0, block: 0xa1, timecodeScale: 0x2ad7b1, position: 0xa7, prevSize: 0xab };
+    blockGroup: 0xa0, block: 0xa1, timecodeScale: 0x2ad7b1, position: 0xa7, prevSize: 0xab,
+    referenceBlock: 0xfb, duration: 0x4489 };
   function concatBytes(chunks, total) {
     const out = new Uint8Array(total);
     let offset = 0;
@@ -396,28 +397,141 @@
     }
     return ebmlElement(ebml.cluster, parts);
   }
-  function mergeWebm(videoBytes, audioBytes) {
-    const video = parseWebm(videoBytes);
-    const audio = parseWebm(audioBytes);
-    const videoTrack = webmTrack(video);
-    const audioTrack = webmTrack(audio);
-    if (!videoTrack || !audioTrack || !video.clusters.length || !audio.clusters.length ||
-        video.scale !== audio.scale) return null;
+  // Blocks of one track in stream order, with absolute timecodes (ticks).
+  function webmBlocks(parsed, trackNumber) {
+    const bytes = parsed.bytes;
+    const list = [];
+    const seen = new Set();
+    for (const cluster of parsed.clusters) {
+      for (const child of ebmlChildren(bytes, cluster.start, cluster.end)) {
+        let block = null;
+        let key = false;
+        if (child.id === ebml.simpleBlock) block = child;
+        else if (child.id === ebml.blockGroup) {
+          const kids = ebmlChildren(bytes, child.start, child.end);
+          block = kids.find(item => item.id === ebml.block);
+          key = !kids.some(item => item.id === ebml.referenceBlock);
+        }
+        if (!block) continue;
+        const number = readVint(bytes, block.start, false);
+        if (!number || number.value !== trackNumber) continue;
+        const at = block.start + number.length;
+        if (at + 3 > block.end) continue;
+        if (child === block) key = !!(bytes[at + 2] & 0x80);
+        const abs = cluster.time + (((bytes[at] << 8) | bytes[at + 1]) << 16 >> 16);
+        if (seen.has(abs)) continue;  // Segments appended twice (seek back).
+        seen.add(abs);
+        list.push({ abs, key, child, block, numberLength: number.length });
+      }
+    }
+    return list;
+  }
+  // Copy of a block with a new track number and cluster-relative timecode.
+  function movedBlock(bytes, item, target, relative) {
+    const block = bytes.slice(item.block.headerStart, item.block.end);
+    const offset = item.block.start - item.block.headerStart;
+    const length = item.numberLength;
+    block.fill(0, offset, offset + length);
+    block[offset + length - 1] = target;
+    block[offset] |= 0x80 >> (length - 1);
+    block[offset + length] = (relative >> 8) & 255;
+    block[offset + length + 1] = relative & 255;
+    if (item.child === item.block) return [block];
+    return ebmlElement(ebml.blockGroup, ebmlChildren(bytes, item.child.start, item.child.end)
+        .map(kid => kid.id === ebml.block ? block : bytes.subarray(kid.headerStart, kid.end)));
+  }
+  function infoWithDuration(info, ticks) {
+    const element = readElement(info, 0);
+    if (!element) return [info];
+    const kids = ebmlChildren(info, element.start, info.length).filter(kid => kid.id !== ebml.duration)
+        .map(kid => info.subarray(kid.headerStart, kid.end));
+    const duration = new Uint8Array(8);
+    new DataView(duration.buffer).setFloat64(0, ticks);
+    return ebmlElement(ebml.info, [...kids, ...ebmlElement(ebml.duration, [duration])]);
+  }
+  // Writes 1-2 single-track WebM streams as one WebM. The first stream is the
+  // anchor: a `trim` ({start, end} seconds) starts at its last keyframe at or
+  // before `start`, and every track is cut there and re-based to 0.
+  function writeWebm(streams, trim, audioOnly) {
+    const parsedList = streams.map(parseWebm);
+    const tracks = parsedList.map(webmTrack);
+    if (tracks.some(track => !track) ||
+        parsedList.some(parsed => !parsed.clusters.length || parsed.scale !== parsedList[0].scale)) return null;
+    const first = parsedList[0];
+    const scale = first.scale;
     const entry = (parsed, track, number) => ebmlElement(ebml.trackEntry, track.fields.flatMap(field =>
         field.id === ebml.trackNumber ? ebmlElement(ebml.trackNumber, [uintBytes(number)]) :
             [parsed.bytes.subarray(field.headerStart, field.end)]));
-    const parts = [video.header,
-      new Uint8Array([0x18, 0x53, 0x80, 0x67, 0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff])];
-    if (video.info) parts.push(video.info);
-    parts.push(...ebmlElement(ebml.tracks, [...entry(video, videoTrack, 1), ...entry(audio, audioTrack, 2)]));
-    const clusters = [
-      ...video.clusters.map(cluster => ({ cluster, parsed: video, source: videoTrack.number, target: 1 })),
-      ...audio.clusters.map(cluster => ({ cluster, parsed: audio, source: audioTrack.number, target: 2 })),
-    ].sort((a, b) => a.cluster.time - b.cluster.time || a.target - b.target);
-    for (const item of clusters) {
-      parts.push(...clusterParts(item.parsed.bytes, item.cluster, item.source, item.target));
+    const body = [];
+    let info = first.info ? [first.info] : [];
+    let range = null;
+    if (!trim) {
+      const clusters = parsedList.flatMap((parsed, index) => parsed.clusters.map(cluster =>
+          ({ cluster, parsed, source: tracks[index].number, target: index + 1 })))
+          .sort((a, b) => a.cluster.time - b.cluster.time || a.target - b.target);
+      for (const item of clusters) {
+        body.push(...clusterParts(item.parsed.bytes, item.cluster, item.source, item.target));
+      }
+    } else {
+      const ticks = seconds => seconds * 1e9 / scale;
+      const startTicks = ticks(trim.start);
+      const endTicks = ticks(trim.end);
+      const blocks = parsedList.map((parsed, index) => webmBlocks(parsed, tracks[index].number));
+      const anchor = blocks[0];
+      const lastAbs = anchor.reduce((max, block) => Math.max(max, block.abs), -Infinity);
+      const step = anchor.length > 1 ? Math.abs(anchor[anchor.length - 1].abs - anchor[anchor.length - 2].abs) : 0;
+      if (!anchor.length || lastAbs + step <= startTicks) {
+        return { error: '선택한 구간에 수집된 데이터가 없습니다' };
+      }
+      let key = -1;
+      anchor.forEach((block, i) => { if (block.key && block.abs <= startTicks + 1e-6) key = i; });
+      if (key < 0) key = anchor.findIndex(block => block.key);
+      if (key < 0) return null;
+      const origin = anchor[key].abs;
+      const kept = blocks.map((list, index) => (index ? list : list.slice(key))
+          .filter(block => block.abs >= origin && block.abs < endTicks));
+      if (!kept[0].length) return { error: '선택한 구간에 수집된 데이터가 없습니다' };
+      // Interleave by time while keeping each track's own order.
+      const order = [];
+      const next = kept.map(() => 0);
+      for (;;) {
+        let pick = -1;
+        kept.forEach((list, i) => {
+          if (next[i] < list.length && (pick < 0 || list[next[i]].abs < kept[pick][next[pick]].abs)) pick = i;
+        });
+        if (pick < 0) break;
+        order.push({ item: kept[pick][next[pick]++], target: pick + 1 });
+      }
+      let clusterTime = -1;
+      let cluster = null;
+      const flush = () => { if (cluster) body.push(...ebmlElement(ebml.cluster, cluster)); };
+      for (const { item, target } of order) {
+        const time = item.abs - origin;
+        if (!cluster || (target === 1 && item.key && time > clusterTime) || time - clusterTime > 30000) {
+          flush();
+          clusterTime = Math.max(0, time);
+          cluster = [...ebmlElement(ebml.timecode, [uintBytes(clusterTime)])];
+        }
+        const index = target - 1;
+        cluster.push(...movedBlock(parsedList[index].bytes, item, target, time - clusterTime));
+      }
+      flush();
+      // Duration: last block of each track plus that track's frame interval.
+      const lastEnd = kept.reduce((max, list) => {
+        if (!list.length) return max;
+        const last = list[list.length - 1].abs;
+        const step = list.length > 1 ? last - list[list.length - 2].abs : 0;
+        return Math.max(max, last + Math.max(0, step));
+      }, origin);
+      const duration = Math.min(lastEnd, endTicks) - origin;
+      if (first.info) info = infoWithDuration(first.info, duration);
+      range = { start: origin * scale / 1e9, end: (origin + duration) * scale / 1e9 };
     }
-    return { parts, type: 'video/webm', extension: 'webm' };
+    const parts = [first.header,
+      new Uint8Array([0x18, 0x53, 0x80, 0x67, 0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]), ...info,
+      ...ebmlElement(ebml.tracks, parsedList.flatMap((parsed, index) => entry(parsed, tracks[index], index + 1))),
+      ...body];
+    return { parts, type: audioOnly ? 'audio/webm' : 'video/webm', extension: 'webm', range };
   }
 
   const u32 = (bytes, pos) => bytes[pos] * 0x1000000 + (bytes[pos + 1] << 16) +
@@ -503,12 +617,140 @@
       seen.add(decode);
       fragments.push({ seconds: decode / timescale, moof: bytes.slice(moof.start, moof.end),
         sequenceOffset: mfhd.content + 4 - moof.start, trackOffset: tfhd.content + 4 - moof.start,
-        mdat: [bytes.subarray(top[i + 1].start, top[i + 1].end)] });
+        mdat: [bytes.subarray(top[i + 1].start, top[i + 1].end)], box: moof, decode });
     }
     if (!fragments.length) return null;
+    // First non-empty edit: presentation time = decode time + cto - mediaTime.
+    let mediaTime = 0;
+    const elst = childBox(bytes, childBox(bytes, traks[0], 'edts'), 'elst');
+    if (elst) {
+      const version = bytes[elst.content];
+      const count = u32(bytes, elst.content + 4);
+      for (let i = 0; i < count; i++) {
+        const at = elst.content + 8 + i * (version === 1 ? 20 : 12);
+        if (at + (version === 1 ? 20 : 12) > elst.end) break;
+        const value = version === 1 ? (u32(bytes, at + 8) | 0) * 2 ** 32 + u32(bytes, at + 12) :
+            u32(bytes, at + 4) | 0;
+        if (value >= 0) { mediaTime = value; break; }
+      }
+    }
     return { ftyp: ftyp && bytes.subarray(ftyp.start, ftyp.end), mvhd: bytes.slice(mvhd.start, mvhd.end),
       trak: bytes.slice(traks[0].start, traks[0].end), trex: bytes.slice(trex.start, trex.end),
-      movieTimescale: u32(bytes, mvhd.content + (bytes[mvhd.content] === 1 ? 20 : 12)), fragments };
+      movieTimescale: u32(bytes, mvhd.content + (bytes[mvhd.content] === 1 ? 20 : 12)), fragments,
+      bytes, timescale, mediaTime, defaults: { duration: u32(bytes, trex.content + 12),
+        size: u32(bytes, trex.content + 16), flags: u32(bytes, trex.content + 20) } };
+  }
+  // Every sample of a fragmented MP4 track, in decode order.
+  function mp4Samples(track) {
+    const bytes = track.bytes;
+    const samples = [];
+    track.fragments.forEach((fragment, index) => {
+      const moof = fragment.box;
+      const traf = childBox(bytes, moof, 'traf');
+      const tfhd = childBox(bytes, traf, 'tfhd');
+      const flags = u32(bytes, tfhd.content) & 0xffffff;
+      let pos = tfhd.content + 8;
+      let { duration, size, flags: sampleFlags } = track.defaults;
+      if (flags & 2) pos += 4;
+      if (flags & 8) { duration = u32(bytes, pos); pos += 4; }
+      if (flags & 0x10) { size = u32(bytes, pos); pos += 4; }
+      if (flags & 0x20) { sampleFlags = u32(bytes, pos); pos += 4; }
+      let dts = fragment.decode;
+      let dataPos = moof.start;
+      for (const trun of readBoxes(bytes, traf.content, traf.end).filter(box => box.type === 'trun')) {
+        const version = bytes[trun.content];
+        const runFlags = u32(bytes, trun.content) & 0xffffff;
+        const count = u32(bytes, trun.content + 4);
+        let at = trun.content + 8;
+        if (runFlags & 1) { dataPos = moof.start + (u32(bytes, at) | 0); at += 4; }
+        let firstFlags = null;
+        if (runFlags & 4) { firstFlags = u32(bytes, at); at += 4; }
+        for (let i = 0; i < count; i++) {
+          const sample = { dts, duration, size, flags: sampleFlags, cto: 0, fragment: index };
+          if (runFlags & 0x100) { sample.duration = u32(bytes, at); at += 4; }
+          if (runFlags & 0x200) { sample.size = u32(bytes, at); at += 4; }
+          if (runFlags & 0x400) { sample.flags = u32(bytes, at); at += 4; }
+          if (runFlags & 0x800) { const value = u32(bytes, at); sample.cto = version ? value | 0 : value; at += 4; }
+          if (i === 0 && firstFlags !== null) sample.flags = firstFlags;
+          if (at > trun.end || dataPos + sample.size > bytes.length) throw new Error('bad trun');
+          sample.data = bytes.subarray(dataPos, dataPos + sample.size);
+          dataPos += sample.size;
+          dts += sample.duration;
+          samples.push(sample);
+        }
+      }
+    });
+    return samples;
+  }
+  // One self-contained fragment (same layout as the Opus fragments: sequence
+  // at 20, track_ID at 44, trun data_offset at 84).
+  function buildFragment(decode, timescale, samples) {
+    const table = samples.flatMap(sample => [sample.duration, sample.size, sample.flags, sample.cto]);
+    const moof = flat(mp4Box('moof', [
+      ...fullBox('mfhd', 0, 0, [words(0)]),
+      ...mp4Box('traf', [
+        ...fullBox('tfhd', 0, 0x20000, [words(1)]),
+        ...fullBox('tfdt', 1, 0, [words(Math.floor(decode / 2 ** 32), decode % 2 ** 32)]),
+        ...fullBox('trun', 1, 0xf01, [words(samples.length, 0, ...table)]),
+      ]),
+    ]));
+    setU32(moof, 84, moof.length + 8);
+    return { seconds: decode / timescale, moof, sequenceOffset: 20, trackOffset: 44,
+      mdat: mp4Box('mdat', samples.map(sample => sample.data)) };
+  }
+  function withEdit(trak, mediaTime) {
+    const kids = readBoxes(trak, 8, trak.length).filter(item => item.type !== 'edts')
+        .map(item => trak.subarray(item.start, item.end));
+    if (mediaTime > 0) {
+      kids.splice(1, 0, ...mp4Box('edts', [...fullBox('elst', 0, 0, [words(1, 0, mediaTime, 0x10000)])]));
+    }
+    return flat(mp4Box('trak', kids));
+  }
+  // Cuts an MP4 track to [start, end) seconds. Without `origin` the track is
+  // the anchor: the cut starts at its last sync sample at or before `start`
+  // and the returned origin is that sample's presentation time. Other tracks
+  // are cut at the anchor's origin. The result is re-based to start at 0.
+  function trimMp4(track, start, end, origin) {
+    const samples = mp4Samples(track);
+    if (!samples.length) return null;
+    const timescale = track.timescale;
+    const present = sample => (sample.dts + sample.cto - track.mediaTime) / timescale;
+    const sync = sample => !(sample.flags & 0x10000);
+    let kept;
+    if (origin === undefined) {
+      if (samples.every(sample => present(sample) + sample.duration / timescale <= start)) {
+        return { track: null, origin: start };
+      }
+      let key = -1;
+      samples.forEach((sample, i) => { if (sync(sample) && present(sample) <= start + 1e-6) key = i; });
+      if (key < 0) key = samples.findIndex(sync);
+      if (key < 0) return null;
+      origin = present(samples[key]);
+      let last = -1;
+      for (let i = key; i < samples.length; i++) if (present(samples[i]) < end) last = i;
+      kept = samples.slice(key, last + 1);
+    } else {
+      kept = samples.filter(sample => present(sample) >= origin - 1e-6 && present(sample) < end);
+    }
+    if (!kept.length) return { track: null, origin };
+    const shift = Math.round(origin * timescale);
+    const lowest = kept.reduce((min, sample) => Math.min(min, sample.dts), Infinity) - shift - track.mediaTime;
+    const editTime = Math.max(0, -lowest);
+    const offset = editTime - shift - track.mediaTime;
+    const fragments = [];
+    let group = [];
+    const flush = () => {
+      if (group.length) fragments.push(buildFragment(group[0].dts + offset, timescale, group));
+      group = [];
+    };
+    kept.forEach((sample, i) => {
+      if (i && sample.fragment !== kept[i - 1].fragment) flush();
+      group.push(sample);
+    });
+    flush();
+    const last = kept.reduce((max, sample) => Math.max(max, present(sample) + sample.duration / timescale), 0);
+    return { track: { ...track, trak: withEdit(track.trak, editTime), edited: true, fragments },
+      origin, end: Math.min(end, last) };
   }
   function opusDuration(frame) {
     if (!frame.length) return 960;
@@ -519,7 +761,8 @@
     return size * (code === 0 ? 1 : code < 3 ? 2 : (frame[1] & 0x3f) || 1);
   }
   // Converts a WebM Opus track into an ISO BMFF track (Opus Sample Entry + dOps).
-  function opusTrack(parsed) {
+  // `range` ({origin, end} seconds) keeps only frames in that range, re-based to origin.
+  function opusTrack(parsed, range) {
     const track = webmTrack(parsed);
     if (!track) return null;
     const field = id => track.fields.find(item => item.id === id);
@@ -574,11 +817,16 @@
         const headerEnd = block.start + number.length + 3;
         if ((bytes[headerEnd - 1] >> 1) & 3) return null;  // Laced Opus blocks are not used by players.
         const relative = ((bytes[block.start + number.length] << 8) | bytes[block.start + number.length + 1]) << 16 >> 16;
+        if (range) {
+          const seconds = (cluster.time + relative) * parsed.scale / 1e9;
+          if (seconds < range.origin - 1e-6 || seconds >= range.end) continue;
+        }
         if (first === null) first = cluster.time + relative;
         frames.push(bytes.subarray(headerEnd, block.end));
       }
       if (!frames.length) continue;
-      const decode = Math.max(0, Math.round(first * parsed.scale * 48 / 1e6));
+      const decode = Math.max(0, Math.round(first * parsed.scale * 48 / 1e6) -
+          (range ? Math.round(range.origin * 48000) : 0));
       const samples = frames.flatMap(frame => [opusDuration(frame), frame.byteLength]);
       const moof = flat(mp4Box('moof', [
         ...fullBox('mfhd', 0, 0, [words(0)]),
@@ -595,29 +843,30 @@
     if (!fragments.length) return null;
     return { ftyp: null, mvhd: null, trak, trex, movieTimescale: 0, fragments };
   }
-  function mergeMp4(video, audio) {
-    if (!video || !audio) return null;
-    const videoTrak = video.trak.slice();
-    let audioTrak = audio.movieTimescale === video.movieTimescale ? audio.trak.slice() :
-        withoutChild(audio.trak, 'edts');
-    const videoOffset = trackIdOffset(videoTrak);
-    const audioOffset = trackIdOffset(audioTrak);
-    if (videoOffset < 0 || audioOffset < 0) return null;
-    setU32(videoTrak, videoOffset, 1);
-    setU32(audioTrak, audioOffset, 2);
-    const videoTrex = video.trex.slice();
-    const audioTrex = audio.trex.slice();
-    setU32(videoTrex, 12, 1);
-    setU32(audioTrex, 12, 2);
-    const mvhd = video.mvhd.slice();
-    setU32(mvhd, mvhd.length - 4, 3);
-    const parts = [video.ftyp || flat(mp4Box('ftyp', [new TextEncoder().encode('isom'), words(512),
+  // Writes 1-2 MP4 tracks (the first one supplies ftyp/mvhd) as one fragmented MP4.
+  function mp4Output(tracks, audioOnly) {
+    if (!tracks.length || tracks.some(track => !track) || !tracks[0].mvhd) return null;
+    const traks = [];
+    const trexes = [];
+    for (const [index, track] of tracks.entries()) {
+      // Source edit lists are in the source movie timescale; ours are timescale-free.
+      const trak = index === 0 || track.edited || track.movieTimescale === tracks[0].movieTimescale ?
+          track.trak.slice() : withoutChild(track.trak, 'edts');
+      const offset = trackIdOffset(trak);
+      if (offset < 0) return null;
+      setU32(trak, offset, index + 1);
+      const trex = track.trex.slice();
+      setU32(trex, 12, index + 1);
+      traks.push(trak);
+      trexes.push(trex);
+    }
+    const mvhd = tracks[0].mvhd.slice();
+    setU32(mvhd, mvhd.length - 4, tracks.length + 1);
+    const parts = [tracks[0].ftyp || flat(mp4Box('ftyp', [new TextEncoder().encode('isom'), words(512),
       new TextEncoder().encode('isomiso6mp41')])),
-    ...mp4Box('moov', [mvhd, videoTrak, audioTrak, ...mp4Box('mvex', [videoTrex, audioTrex])])];
-    const fragments = [
-      ...video.fragments.map(fragment => ({ fragment, track: 1 })),
-      ...audio.fragments.map(fragment => ({ fragment, track: 2 })),
-    ].sort((a, b) => a.fragment.seconds - b.fragment.seconds || a.track - b.track);
+    ...mp4Box('moov', [mvhd, ...traks, ...mp4Box('mvex', trexes)])];
+    const fragments = tracks.flatMap((track, index) => track.fragments.map(fragment => ({ fragment, track: index + 1 })))
+        .sort((a, b) => a.fragment.seconds - b.fragment.seconds || a.track - b.track);
     let sequence = 1;
     for (const { fragment, track } of fragments) {
       const moof = fragment.moof.slice();
@@ -625,21 +874,46 @@
       setU32(moof, fragment.trackOffset, track);
       parts.push(moof, ...fragment.mdat);
     }
-    return { parts, type: 'video/mp4', extension: 'mp4' };
+    return audioOnly ? { parts, type: 'audio/mp4', extension: 'm4a' } :
+        { parts, type: 'video/mp4', extension: 'mp4' };
   }
-  function mergeCapture(videoGroup, audioGroup) {
-    if (!videoGroup?.init || !audioGroup?.init) return { error: '초기화 데이터가 없어 합칠 수 없습니다' };
-    const video = concatBytes(videoGroup.chunks, videoGroup.bytes);
-    const audio = concatBytes(audioGroup.chunks, audioGroup.bytes);
-    const videoWebm = videoGroup.mime.endsWith('/webm');
-    const audioWebm = audioGroup.mime.endsWith('/webm');
-    let merged = null;
+  // Builds a file from a captured video and/or audio group, optionally cut to
+  // `trim` ({start, end} seconds). Returns {parts, type, extension, range} or
+  // {error}. The video (or the only) track decides where a cut starts.
+  function buildCapture(videoGroup, audioGroup, trim) {
+    const groups = [videoGroup, audioGroup].filter(Boolean);
+    if (!groups.length || groups.some(group => !group.init)) return { error: '초기화 데이터가 없어 처리할 수 없습니다' };
+    const failed = { error: '데이터 구조를 해석하지 못했습니다' };
+    const data = groups.map(group => concatBytes(group.chunks, group.bytes));
+    const webm = groups.map(group => group.mime.endsWith('/webm'));
+    const audioOnly = !videoGroup;
     try {
-      if (videoWebm && audioWebm) merged = mergeWebm(video, audio);
-      else if (!videoWebm) merged = mergeMp4(mp4Track(video), audioWebm ? opusTrack(parseWebm(audio)) : mp4Track(audio));
-      else return { error: 'WebM 영상과 MP4 오디오 조합은 자동으로 합칠 수 없습니다' };
-    } catch { merged = null; }
-    return merged || { error: '데이터 구조를 해석하지 못했습니다' };
+      if (webm[0] && (groups.length === 1 || webm[1])) return writeWebm(data, trim, audioOnly) || failed;
+      if (webm[0]) return { error: 'WebM 영상과 MP4 오디오 조합은 자동으로 합칠 수 없습니다' };
+      let anchor = mp4Track(data[0]);
+      if (!anchor) return failed;
+      let range = null;
+      if (trim) {
+        const cut = trimMp4(anchor, trim.start, trim.end);
+        if (!cut) return failed;
+        if (!cut.track) return { error: '선택한 구간에 수집된 데이터가 없습니다' };
+        anchor = cut.track;
+        range = { start: cut.origin, end: cut.end };
+      }
+      const tracks = [anchor];
+      if (groups.length > 1) {
+        let second = null;
+        if (webm[1]) second = opusTrack(parseWebm(data[1]), range && { origin: range.start, end: trim.end });
+        else {
+          second = mp4Track(data[1]);
+          if (second && range) second = trimMp4(second, trim.start, trim.end, range.start)?.track || null;
+        }
+        if (!second) return range ? { error: '선택한 구간의 오디오가 없거나 자를 수 없습니다' } : failed;
+        tracks.push(second);
+      }
+      const output = mp4Output(tracks, audioOnly);
+      return output ? { ...output, range } : failed;
+    } catch { return failed; }
   }
   function bestCaptureGroup(kind) {
     let best = null;
@@ -659,10 +933,60 @@
         sum + Math.max(0, Math.min(end, duration) - Math.max(start, 0)), 0);
     return Math.max(0, Math.min(1, covered / duration));
   }
-  function captureFileName(kind, mime, extension) {
-    const title = document.title.replace(/^\(\d+\)\s*/, '').replace(/\s*-\s*YouTube\s*$/i, '')
+  // Share of [from, to) seconds already buffered (and so captured).
+  function rangeCoverage(kind, from, to) {
+    if (!(to > from)) return 0;
+    const ranges = [];
+    for (const entry of capture.tracks) {
+      if (entry.kind === kind) for (const [start, end] of entry.ranges) mergeRanges(ranges, start, end);
+    }
+    const covered = ranges.reduce((sum, [start, end]) =>
+        sum + Math.max(0, Math.min(end, to) - Math.max(start, from)), 0);
+    return Math.max(0, Math.min(1, covered / (to - from)));
+  }
+  // ---- Time range ("구간만 저장") ----
+  // Kept in memory for the current video only; cleared when the video changes.
+  const trimState = { enabled: false, start: '', end: '', videoId: '' };
+  function parseTime(text) {
+    const value = String(text ?? '').trim();
+    if (!value) return null;
+    if (!/^\d+(?:\.\d+)?$|^\d+(?::[0-5]?\d){1,2}(?:\.\d+)?$/.test(value)) return NaN;
+    return value.split(':').reduce((sum, part) => sum * 60 + Number(part), 0);
+  }
+  function activeTrim() {
+    if (!trimState.enabled) return null;
+    const start = parseTime(trimState.start);
+    const end = parseTime(trimState.end);
+    if (Number.isNaN(start) || Number.isNaN(end)) {
+      return { error: '시간 형식이 올바르지 않습니다 (예: 83, 1:23, 1:02:03.5)' };
+    }
+    const range = { start: start ?? 0, end: end ?? Infinity };
+    if (range.end <= range.start) return { error: '끝 시간은 시작 시간보다 뒤여야 합니다' };
+    return range;
+  }
+  function preciseTime(seconds) {
+    const tenths = Math.round(seconds * 10) / 10;
+    const whole = Math.floor(tenths);
+    const fraction = tenths - whole >= 0.05 ? `.${Math.round((tenths - whole) * 10)}` : '';
+    return formatTime(whole) + fraction;
+  }
+  function rangeText(range) {
+    return range ? `${preciseTime(range.start)}~${preciseTime(range.end)} 구간` : '';
+  }
+  function rangeLabel(range) {
+    if (!range) return '';
+    const part = seconds => {
+      const total = Math.round(seconds);
+      const hours = Math.floor(total / 3600);
+      const minutes = String(Math.floor(total / 60) % 60).padStart(hours ? 2 : 1, '0');
+      return `${hours ? hours + 'h' : ''}${minutes}m${String(total % 60).padStart(2, '0')}s`;
+    };
+    return ` [${part(range.start)}-${part(range.end)}]`;
+  }
+  function captureFileName(kind, mime, extension, range) {
+    const title = (document.title.replace(/^\(\d+\)\s*/, '').replace(/\s*-\s*YouTube\s*$/i, '')
         .replace(/[\\/:*?"<>|\u0000-\u001f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120) ||
-        'youtube-video';
+        'youtube-video') + rangeLabel(range);
     if (extension) return `${title}.${extension}`;
     const suffix = mime === 'audio/mp4' ? 'm4a' : mime.endsWith('/mp4') ? 'mp4' : 'webm';
     return `${title}.${kind}.${suffix}`;
@@ -672,6 +996,8 @@
     if (capture.protected || video?.mediaKeys) return '보호된(DRM) 영상은 저장할 수 없습니다.';
     const group = bestCaptureGroup(kind);
     if (!group?.bytes) return kind === 'video' ? '수집된 영상 데이터가 없습니다.' : '수집된 오디오 데이터가 없습니다.';
+    const trim = activeTrim();
+    if (trim?.error) return `${trim.error}.`;
     const download = (parts, type, name) => {
       const url = URL.createObjectURL(new Blob(parts, { type }));
       const link = document.createElement('a');
@@ -684,15 +1010,22 @@
     let reason = '';
     if (kind === 'video' && initTrackCount(group) > 1) {
       const extension = group.mime.endsWith('/webm') ? 'webm' : 'mp4';
-      return `${download(group.chunks, group.mime, captureFileName('', '', extension))} (영상+오디오가 이미 한 파일) 저장을 시작했습니다.`;
+      const note = trim ? ' · 이미 합쳐진 스트림은 구간 자르기를 지원하지 않아 전체를 저장합니다' : '';
+      return `${download(group.chunks, group.mime, captureFileName('', '', extension))} (영상+오디오가 이미 한 파일${note}) 저장을 시작했습니다.`;
     }
+    const detail = (base, range) => [base, rangeText(range)].filter(Boolean).join(', ');
     if (kind === 'video' && settings.mergeAV) {
       const audio = bestCaptureGroup('audio');
-      const merged = audio?.bytes ? mergeCapture(group, audio) : { error: '수집된 오디오가 없습니다' };
+      const merged = audio?.bytes ? buildCapture(group, audio, trim) : { error: '수집된 오디오가 없습니다' };
       if (merged.parts) {
-        return `${download(merged.parts, merged.type, captureFileName('', '', merged.extension))} (영상+오디오) 저장을 시작했습니다.`;
+        return `${download(merged.parts, merged.type, captureFileName('', '', merged.extension, merged.range))} (${detail('영상+오디오', merged.range)}) 저장을 시작했습니다.`;
       }
       reason = `합치지 못했습니다(${merged.error}). 영상만 저장합니다. 오디오는 '오디오 저장'으로 받으세요. `;
+    }
+    if (trim) {
+      const single = kind === 'video' ? buildCapture(group, null, trim) : buildCapture(null, group, trim);
+      if (!single.parts) return reason + `구간을 자르지 못했습니다(${single.error}).`;
+      return reason + `${download(single.parts, single.type, captureFileName(kind, single.type, '', single.range))} (${rangeText(single.range)}) 저장을 시작했습니다.`;
     }
     return reason + `${download(group.chunks, group.mime, captureFileName(kind, group.mime))} 저장을 시작했습니다.`;
   }
@@ -791,6 +1124,13 @@
       .actions { display:flex; flex-wrap:wrap; gap:6px; margin-top:10px; }
       .message { min-height:1.5em; margin:10px 0 0; color:#e2e8f0; }
       .note { color:#93a5b3; margin:10px 0 0; font-size:11.5px; }
+      .trim { margin:0 0 4px 22px; }
+      .trim-row { display:flex; align-items:center; gap:6px; margin:4px 0; }
+      .trim-row span { width:28px; color:#bccbd6; }
+      .trim-row input { flex:1; min-width:0; padding:5px 8px; background:#0f1923; color:inherit;
+        border:1px solid #426579; border-radius:8px; font-variant-numeric:tabular-nums; }
+      .trim-row button { padding:5px 9px; }
+      .trim-info { margin:4px 0 0; } .trim-info[data-tone="error"] { color:#fca5a5; }
     `;
     const panel = document.createElement('section');
     panel.className = 'panel';
@@ -894,6 +1234,71 @@
       label.append(input, document.createTextNode(' ' + text));
       return label;
     };
+    // Time range: "구간만 저장" with start/end fields and "현재" (current time) buttons.
+    const trimLabel = document.createElement('label');
+    const trimToggle = document.createElement('input');
+    trimToggle.type = 'checkbox';
+    trimToggle.id = 'trim-enabled';
+    trimToggle.checked = trimState.enabled;
+    trimToggle.setAttribute('aria-label', '구간만 저장');
+    trimLabel.append(trimToggle, document.createTextNode(' 구간만 저장 (시간으로 자르기)'));
+    const trimBox = document.createElement('div');
+    trimBox.className = 'trim';
+    const trimInputs = {};
+    for (const [name, text, placeholder] of [['start', '시작', '0:00'], ['end', '끝', '끝까지']]) {
+      const row = document.createElement('div');
+      row.className = 'trim-row';
+      const label = document.createElement('span');
+      label.textContent = text;
+      const input = document.createElement('input');
+      input.type = 'text';
+      input.id = `trim-${name}`;
+      input.placeholder = placeholder;
+      input.inputMode = 'decimal';
+      input.autocomplete = 'off';
+      input.spellcheck = false;
+      input.setAttribute('aria-label', `${text} 시간 (예: 1:23, 1:02:03, 83.5)`);
+      input.value = trimState[name];
+      input.addEventListener('input', () => {
+        trimState[name] = input.value;
+        trimState.videoId = currentVideoId();
+        renderSavePanel();
+      });
+      // Keep typed digits/letters away from page hotkeys (e.g. YouTube seek keys).
+      for (const type of ['keydown', 'keyup', 'keypress']) {
+        input.addEventListener(type, event => {
+          event.stopPropagation();
+          if (type === 'keydown' && event.key === 'Escape') setSavePanel('mini');
+          if (type === 'keydown' && event.key === 'Enter') input.blur();
+        });
+      }
+      const now = document.createElement('button');
+      now.type = 'button';
+      now.id = `trim-${name}-now`;
+      now.textContent = '현재';
+      now.title = `현재 재생 위치를 ${text} 시간으로`;
+      now.addEventListener('click', () => {
+        const time = mainMedia()?.currentTime;
+        if (!Number.isFinite(time)) return;
+        input.value = preciseTime(time);
+        trimState[name] = input.value;
+        trimState.videoId = currentVideoId();
+        renderSavePanel();
+      });
+      row.append(label, input, now);
+      trimBox.append(row);
+      trimInputs[name] = input;
+    }
+    const trimInfo = document.createElement('p');
+    trimInfo.className = 'note trim-info';
+    trimInfo.id = 'trim-info';
+    trimInfo.setAttribute('aria-live', 'polite');
+    trimBox.append(trimInfo);
+    trimToggle.addEventListener('change', () => {
+      trimState.enabled = trimToggle.checked;
+      trimState.videoId = currentVideoId();
+      renderSavePanel();
+    });
     const message = document.createElement('p');
     message.className = 'message';
     message.id = 'save-message';
@@ -945,7 +1350,7 @@
     body.append(state, bar, progress, values,
         option('captureVideo', '재생 데이터 수집 (변경 시 새로고침)', () => location.reload()),
         option('mergeAV', '저장 시 영상·오디오 자동 합치기', () => renderSavePanel()),
-        actions, message, note);
+        trimLabel, trimBox, actions, message, note);
     panel.append(header, summary, body);
     shadow.append(style, panel);
     shadow.addEventListener('keydown', event => {
@@ -955,7 +1360,8 @@
     settings.panelPosition = readGlobalPosition();
     placePanel(settings.panelPosition);
     savePanel = { host, body, summary, minimize, headerDot, stateDot, stateText, fill, bar,
-      progressPercent, progressTime, valueNodes, buttons, isBusy: () => busy };
+      progressPercent, progressTime, valueNodes, buttons, isBusy: () => busy,
+      trim: { label: trimLabel, toggle: trimToggle, box: trimBox, inputs: trimInputs, info: trimInfo } };
     setSavePanel(settings.savePanel);
   }
   function formatTime(seconds) {
@@ -1028,6 +1434,34 @@
     savePanel.buttons.audio.disabled = busy;
     savePanel.buttons.video.hidden = !settings.captureVideo && !video?.bytes;
     savePanel.buttons.audio.hidden = !settings.captureVideo && !audio?.bytes;
+    const trimUi = savePanel.trim;
+    trimUi.toggle.checked = trimState.enabled;
+    // Cutting applies to captured streams only.
+    const showTrim = !savePanel.buttons.video.hidden || !savePanel.buttons.audio.hidden;
+    trimUi.label.hidden = !showTrim;
+    trimUi.box.hidden = !showTrim || !trimState.enabled;
+    for (const name of ['start', 'end']) {
+      const input = trimUi.inputs[name];
+      if (input.value !== trimState[name] && input !== savePanel.host.shadowRoot.activeElement) {
+        input.value = trimState[name];
+      }
+    }
+    if (trimState.enabled) {
+      const trim = activeTrim();
+      let info;
+      if (trim.error) info = trim.error;
+      else {
+        const end = Number.isFinite(trim.end) ? trim.end : duration;
+        const kind = video?.bytes || !audio?.bytes ? 'video' : 'audio';
+        const covered = Number.isFinite(end) && end > trim.start ?
+            `수집됨 ${Math.round(rangeCoverage(kind, trim.start, end) * 100)}%` : '';
+        info = [`요청 ${preciseTime(trim.start)}~${Number.isFinite(trim.end) ? preciseTime(trim.end) : '끝'}`,
+          covered, '시작은 바로 앞 키프레임으로 맞춰짐 · 재인코딩 없음',
+          direct ? '원본 파일 저장은 항상 전체' : ''].filter(Boolean).join(' · ');
+      }
+      trimUi.info.dataset.tone = trim.error ? 'error' : '';
+      set(trimUi.info, info);
+    }
     set(savePanel.summary, settings.captureVideo ?
         `${text} · ${coverage}% · ${megabytes(capture.bytes)}` : text);
   }
@@ -1076,12 +1510,17 @@
     panelMounted: !!savePanel, captureBytes: capture.bytes,
     captureVideoBytes: bestCaptureGroup('video')?.bytes || 0,
     captureAudioBytes: bestCaptureGroup('audio')?.bytes || 0,
-    directSource: directSource(mainMedia()) });
+    directSource: directSource(mainMedia()),
+    trim: { enabled: trimState.enabled, start: trimState.start, end: trimState.end, parsed: activeTrim() } });
   Object.defineProperty(window, key, {
     value: Object.freeze({ getStatus: status }), configurable: false,
   });
   setInterval(() => {
     if (settings.captureVideo && capture.videoId !== currentVideoId()) resetCapture();
+    if ((trimState.start || trimState.end) && trimState.videoId !== currentVideoId()) {
+      trimState.start = '';
+      trimState.end = '';
+    }
     if (settings.savePanel !== 'closed') mountSavePanel();
     if (savePanel) renderSavePanel();
   }, 1000);

@@ -718,7 +718,7 @@ try {
   await setSaveOption('savePanel', 'open');
   await navigateTo('https://video.example.test/__simpbrowser_generic_mse', 'Generic MSE fixture');
   await waitFor(`!!${genericRoot}?.querySelector('#save-video')`, 'generic capture panel');
-  const streamSave = buffers => evaluate(`(async()=>{
+  const streamSave = (buffers, trim = null) => evaluate(`(async()=>{
     const root=${genericRoot};
     root.querySelector('#reset-capture').click();
     const element=document.createElement('video');element.muted=true;document.body.append(element);
@@ -730,6 +730,16 @@ try {
     for(let i=0;i<sources.length;i++){const bytes=loaded[i],cut=Math.floor(bytes.length*0.41);
       for(const part of [bytes.subarray(0,cut),bytes.subarray(cut)]){sources[i].appendBuffer(part);
         await new Promise((r,j)=>{sources[i].addEventListener('updateend',r,{once:true});sources[i].addEventListener('error',()=>j(new Error('append failed')),{once:true})})}}
+    const trim=${JSON.stringify(trim)};
+    const toggle=root.querySelector('#trim-enabled');
+    if(!!trim!==toggle.checked)toggle.click();
+    if(trim){
+      element.currentTime=trim.now;await new Promise(r=>element.addEventListener('seeked',r,{once:true}));
+      await new Promise(r=>setTimeout(r,50));
+      root.querySelector('#trim-start-now').click();
+      const end=root.querySelector('#trim-end');end.value=trim.end;end.dispatchEvent(new Event('input'));
+    }
+    const startValue=root.querySelector('#trim-start').value,info=root.querySelector('#trim-info').textContent;
     const original=URL.createObjectURL;let blob;URL.createObjectURL=b=>{blob=b;return original.call(URL,b)};
     const click=HTMLAnchorElement.prototype.click;let name='';HTMLAnchorElement.prototype.click=function(){name=this.download};
     root.querySelector('#save-video').click();
@@ -739,7 +749,7 @@ try {
     const player=document.createElement('video');player.muted=true;player.src=original.call(URL,blob);document.body.append(player);
     await new Promise((r,j)=>{player.onloadedmetadata=r;player.onerror=()=>j(new Error('saved file error '+player.error?.code))});
     await player.play();await new Promise(r=>setTimeout(r,1500));
-    const result={name,size:blob.size,message:root.querySelector('#save-message').textContent,width:player.videoWidth,duration:player.duration,
+    const result={name,size:blob.size,startValue,info,message:root.querySelector('#save-message').textContent,width:player.videoWidth,duration:player.duration,
       audioBytes:player.webkitAudioDecodedByteCount,videoBytes:player.webkitVideoDecodedByteCount};
     player.remove();element.remove();return result})()`);
   const separate = await streamSave([['h264.mp4', 'video/mp4; codecs="avc1.640015"'], ['aac.m4a', 'audio/mp4; codecs="mp4a.40.2"']]);
@@ -749,11 +759,31 @@ try {
   assert.equal(muxed.name, 'Generic MSE fixture.mp4', muxed.message);
   assert.ok(muxed.message.includes('이미 한 파일'), muxed.message);
   assert.ok(muxed.width === 320 && muxed.audioBytes > 0 && muxed.videoBytes > 0, JSON.stringify(muxed));
+  passed('streaming-capture-and-merge-on-other-sites-including-premuxed-streams',
+      `separate ${separate.size}B; premuxed ${muxed.size}B`);
+  // Time range: "현재" fills the start from the playhead (1.4s), the cut snaps
+  // to the keyframe at 1.0s and ends at 3.0s; WebM with an empty end runs to the end.
+  const trimmedMp4 = await streamSave([['h264.mp4', 'video/mp4; codecs="avc1.640015"'], ['aac.m4a', 'audio/mp4; codecs="mp4a.40.2"']], { now: 1.4, end: '3' });
+  assert.equal(trimmedMp4.startValue, '0:01.4');
+  assert.ok(trimmedMp4.info.includes('요청 0:01.4~0:03'), trimmedMp4.info);
+  assert.equal(trimmedMp4.name, 'Generic MSE fixture [0m01s-0m03s].mp4', trimmedMp4.message);
+  assert.ok(trimmedMp4.message.includes('0:01~0:03 구간'), trimmedMp4.message);
+  assert.ok(trimmedMp4.width === 320 && Math.abs(trimmedMp4.duration - 2) < 0.15 &&
+      trimmedMp4.audioBytes > 0 && trimmedMp4.videoBytes > 0, JSON.stringify(trimmedMp4));
+  const trimmedWebm = await streamSave([['vp9.webm', 'video/webm; codecs="vp9"'], ['opus.webm', 'audio/webm; codecs="opus"']], { now: 2.2, end: '' });
+  assert.equal(trimmedWebm.name, 'Generic MSE fixture [0m02s-0m04s].webm', trimmedWebm.message);
+  assert.ok(trimmedWebm.width === 320 && Math.abs(trimmedWebm.duration - 2) < 0.15 &&
+      trimmedWebm.audioBytes > 0 && trimmedWebm.videoBytes > 0, JSON.stringify(trimmedWebm));
+  await evaluate(`(()=>{const e=${genericRoot}.querySelector('#trim-end');e.value='0:00.5';e.dispatchEvent(new Event('input'))})()`);
+  await waitFor(`${genericRoot}.querySelector('#trim-info').dataset.tone === 'error'`, 'invalid range reported');
+  await evaluate(`${genericRoot}.querySelector('#save-video').click()`);
+  await waitFor(`${genericRoot}.querySelector('#save-message').textContent.includes('끝 시간은 시작 시간보다 뒤여야')`, 'invalid range blocks saving');
+  assert.equal((await evaluate(saveStatus)).trim.enabled, true);
+  passed('time-range-trim-saves-only-the-selected-part',
+      `mp4 ${trimmedMp4.duration.toFixed(2)}s ${trimmedMp4.size}B; webm ${trimmedWebm.duration.toFixed(2)}s ${trimmedWebm.size}B`);
   const genericShot = await call('Page.captureScreenshot', { format: 'png' });
   await writeFile(path.join(directory, 'save-panel-generic.png'), Buffer.from(genericShot.data, 'base64'));
   await evaluate(`localStorage.removeItem('simpbrowser.video-save.v1')`);
-  passed('streaming-capture-and-merge-on-other-sites-including-premuxed-streams',
-      `separate ${separate.size}B; premuxed ${muxed.size}B`);
   assert.deepEqual(networkErrors, []);
   await call('Fetch.disable');
   if (!injected) {
