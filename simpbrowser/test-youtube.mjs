@@ -143,10 +143,10 @@ try {
   await navigate(fixtureUrl);
   assert.equal(await evaluate('window.beforePage'), true);
   passed('installed-before-page-scripts');
-  assert.equal((await evaluate(status)).version, 9);
+  assert.equal((await evaluate(status)).version, 10);
   assert.equal((await evaluate(status)).nativeSkip, true);
   assert.equal(await evaluate(`typeof window.simpbrowserNativeClick`), 'undefined');
-  passed('ad-module-version-9-installed-with-private-native-activation');
+  passed('ad-module-version-10-installed-with-private-native-activation');
   const defaults = await evaluate(status);
   assert.equal(defaults.ads, false);
   assert.equal(defaults.autoSkip, true);
@@ -286,14 +286,14 @@ try {
   // Repeated identical init segments reuse one group: init + two bodies.
   assert.equal(captured.captureVideoBytes, 8 + 6 + 6);
   assert.equal(captured.captureAudioBytes, 8 + 3 + 3);
-  await waitFor(`!!document.querySelector('#simpbrowser-youtube-settings')?.shadowRoot.querySelector('#save-video')`, 'capture controls');
-  const saved = await evaluate(`(async()=>{const original=URL.createObjectURL;let blob;URL.createObjectURL=b=>{blob=b;return original.call(URL,b)};const names=[];const click=HTMLAnchorElement.prototype.click;HTMLAnchorElement.prototype.click=function(){names.push(this.download)};document.title='(3) Test: clip/one - YouTube';const root=document.querySelector('#simpbrowser-youtube-settings').shadowRoot;const wait=n=>new Promise(r=>{const t=setInterval(()=>{if(names.length>=n){clearInterval(t);r()}},20)});root.querySelector('#save-video').click();await wait(1);const videoBlob=blob;root.querySelector('#save-audio').click();await wait(2);URL.createObjectURL=original;HTMLAnchorElement.prototype.click=click;return {names,videoSize:videoBlob.size,videoType:videoBlob.type,audioSize:blob.size,head:[...new Uint8Array(await videoBlob.slice(0,4).arrayBuffer())]}})()`);
+  await waitFor(`!!document.querySelector('#simpbrowser-video-save')?.shadowRoot.querySelector('#save-video')`, 'capture controls');
+  const saved = await evaluate(`(async()=>{const original=URL.createObjectURL;let blob;URL.createObjectURL=b=>{blob=b;return original.call(URL,b)};const names=[];const click=HTMLAnchorElement.prototype.click;HTMLAnchorElement.prototype.click=function(){names.push(this.download)};document.title='(3) Test: clip/one - YouTube';const root=document.querySelector('#simpbrowser-video-save').shadowRoot;const wait=n=>new Promise(r=>{const t=setInterval(()=>{if(names.length>=n){clearInterval(t);r()}},20)});root.querySelector('#save-video').click();await wait(1);const videoBlob=blob;root.querySelector('#save-audio').click();await wait(2);URL.createObjectURL=original;HTMLAnchorElement.prototype.click=click;return {names,videoSize:videoBlob.size,videoType:videoBlob.type,audioSize:blob.size,head:[...new Uint8Array(await videoBlob.slice(0,4).arrayBuffer())]}})()`);
   assert.deepEqual(saved.names, ['Test clip one.video.webm', 'Test clip one.audio.m4a']);
   assert.equal(saved.videoSize, 20);
   assert.equal(saved.videoType, 'video/webm');
   assert.equal(saved.audioSize, 14);
   assert.deepEqual(saved.head, [0x1a, 0x45, 0xdf, 0xa3]);
-  await evaluate(`document.querySelector('#simpbrowser-youtube-settings').shadowRoot.querySelector('#reset-capture').click()`);
+  await evaluate(`document.querySelector('#simpbrowser-video-save').shadowRoot.querySelector('#reset-capture').click()`);
   assert.equal((await evaluate(status)).captureBytes, 0);
   passed('video-capture-opt-in-groups-segments-and-saves-separate-files');
   // Real VP9/Opus, H.264/AAC and AV1/Opus segments, appended in split chunks like a
@@ -306,7 +306,7 @@ try {
   const mergeResults = [];
   for (const [videoFile, videoType, audioFile, audioType, extension] of mergeCases) {
     const merged = await evaluate(`(async()=>{
-      const root=document.querySelector('#simpbrowser-youtube-settings').shadowRoot;
+      const root=document.querySelector('#simpbrowser-video-save').shadowRoot;
       root.querySelector('#reset-capture').click();
       const load=name=>fetch('/__simpbrowser_media/'+name).then(r=>r.arrayBuffer()).then(b=>new Uint8Array(b));
       const [videoBytes,audioBytes]=await Promise.all([load(${JSON.stringify(videoFile)}),load(${JSON.stringify(audioFile)})]);
@@ -321,7 +321,7 @@ try {
       const click=HTMLAnchorElement.prototype.click;let name='';HTMLAnchorElement.prototype.click=function(){name=this.download};
       document.title='Merge test - YouTube';
       root.querySelector('#save-video').click();
-      const message=root.querySelector('#save-video').parentElement.nextElementSibling;
+      const message=root.querySelector('#save-message');
       const deadline=performance.now()+10000;
       while(!name&&performance.now()<deadline)await new Promise(r=>setTimeout(r,50));
       URL.createObjectURL=original;HTMLAnchorElement.prototype.click=click;
@@ -343,10 +343,38 @@ try {
     mergeResults.push(`${videoFile}+${audioFile}: ${merged.size}B ${merged.duration.toFixed(2)}s`);
   }
   passed('merged-av-files-play-with-both-tracks-for-webm-mp4-and-av1-opus', mergeResults.join('; '));
+  const savePanel = `document.querySelector('#simpbrowser-video-save')`;
+  const panelRoot = `${savePanel}.shadowRoot`;
+  assert.equal(await evaluate(`${savePanel}.hidden`), true);
+  await evaluate(`document.dispatchEvent(new KeyboardEvent('keydown',{code:'KeyS',key:'S',altKey:true,shiftKey:true,bubbles:true}))`);
+  await waitFor(`!${savePanel}.hidden && ${panelRoot}.querySelector('#save-video-info').textContent.match(/[KMG]B/)`, 'save popup opened by shortcut');
+  const panelState = await evaluate(`(()=>{const r=${panelRoot};const t=id=>r.querySelector(id).textContent;return {state:t('#save-state'),coverage:t('#save-coverage'),video:t('#save-video-info'),audio:t('#save-audio-info'),output:t('#save-output-info'),button:t('#save-video'),settingsHasSave:!!document.querySelector('#simpbrowser-youtube-settings').shadowRoot.querySelector('#save-video')}})()`);
+  assert.ok(panelState.state.length > 0);
+  assert.match(panelState.coverage, /^확보 구간 \d+%$/);
+  assert.match(panelState.video, /[KMG]B · MP4$/);
+  assert.match(panelState.audio, /[KMG]B · WEBM$/);
+  assert.equal(panelState.output, '한 파일 · MP4');
+  assert.equal(panelState.button, '동영상 저장 (영상+오디오)');
+  assert.equal(panelState.settingsHasSave, false);
+  await evaluate(`${panelRoot}.querySelector('#save-minimize').click()`);
+  assert.equal(await evaluate(`${panelRoot}.querySelector('.body').hidden`), true);
+  await waitFor(`/%/.test(${panelRoot}.querySelector('#save-summary').textContent) && !${panelRoot}.querySelector('#save-summary').hidden`, 'minimized status summary');
+  assert.equal((await evaluate(status)).savePanel, 'mini');
+  await evaluate(`${panelRoot}.querySelector('#save-minimize').click()`);
+  await evaluate(`document.body.style.background='#0f0f0f'`);
+  const panelShot = await call('Page.captureScreenshot', { format: 'png' });
+  await writeFile(path.join(directory, 'save-panel.png'), Buffer.from(panelShot.data, 'base64'));
+  await evaluate(`${panelRoot}.querySelector('#save-close').click()`);
+  assert.equal(await evaluate(`${savePanel}.hidden`), true);
+  assert.equal((await evaluate(status)).savePanel, 'closed');
+  await evaluate(`document.querySelector('#simpbrowser-youtube-settings').shadowRoot.querySelector('#open-save-panel').click()`);
+  assert.equal(await evaluate(`${savePanel}.hidden`), false);
+  passed('separate-save-popup-shows-live-status-and-minimize-close-persist', JSON.stringify(panelState));
   await evaluate(`(()=>{const k='simpbrowser.youtube.settings.v1';const s=JSON.parse(localStorage.getItem(k));s.mergeAV=false;localStorage.setItem(k,JSON.stringify(s))})()`);
   await navigate(fixtureUrl+'?merge-off=1');
-  await waitFor(`document.querySelector('#simpbrowser-youtube-settings')?.shadowRoot.querySelector('#save-video')?.textContent === '영상 저장'`, 'merge option off label');
+  await waitFor(`document.querySelector('#simpbrowser-video-save')?.shadowRoot.querySelector('#save-video')?.textContent === '영상 저장'`, 'merge option off label');
   assert.equal((await evaluate(status)).mergeAV, false);
+  assert.equal(await evaluate(`document.querySelector('#simpbrowser-video-save').hidden`), false);
   passed('merge-option-persists-and-updates-save-button');
   await evaluate(`(()=>{const k='simpbrowser.youtube.settings.v1';const s=JSON.parse(localStorage.getItem(k)||'{}');s.adOptionsVersion=1;s.captureVideo=false;localStorage.setItem(k,JSON.stringify(s))})()`);
   await navigate(fixtureUrl);

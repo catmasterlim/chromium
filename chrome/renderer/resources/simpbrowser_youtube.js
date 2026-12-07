@@ -13,7 +13,7 @@
           domain => host === domain || host.endsWith('.' + domain))) return;
   const key = Symbol.for('simpbrowser.youtube.v1');
   if (window[key]) return;
-  const moduleVersion = 9;
+  const moduleVersion = 10;
 
   const storageKey = 'simpbrowser.youtube.settings.v1';
   const qualities = [
@@ -27,7 +27,7 @@
   const heights = new Map(qualities.map(([id, , height]) => [id, height]));
   let settings = { quality: 'hd1080', ads: false, autoSkip: true, muteAds: false,
     forceSeek: false, hidePopups: true, captureVideo: false, mergeAV: true, adOptionsVersion: 1,
-    showControls: false, diagnostics: true };
+    showControls: false, diagnostics: true, savePanel: 'closed' };
   try {
     const saved = JSON.parse(localStorage.getItem(storageKey));
     if (saved && heights.has(saved.quality)) settings.quality = saved.quality;
@@ -42,6 +42,7 @@
       settings.showControls = saved.showControls;
     }
     if (saved && typeof saved.diagnostics === 'boolean') settings.diagnostics = saved.diagnostics;
+    if (['open', 'mini', 'closed'].includes(saved?.savePanel)) settings.savePanel = saved.savePanel;
   } catch {}  // Storage can be unavailable in third-party/private frames.
   const stats = { blockedRequests: 0, nativeBlockedRequests: 0,
     cleanedResponses: 0, skippedAds: 0, observedAdResources: 0,
@@ -149,7 +150,7 @@
   // until the user presses a save button. Segments are grouped by their
   // initialization segment so quality/format switches do not corrupt a file.
   const capture = { tracks: [], bytes: 0, limit: 2 * 1024 ** 3, full: false,
-    protected: false, videoId: '' };
+    protected: false, videoId: '', lastAppendAt: -Infinity };
   const captureEntries = new WeakMap();
   function currentVideoId() {
     try {
@@ -230,6 +231,7 @@
       entry.current.chunks.push(media);
       entry.current.bytes += media.byteLength;
       capture.bytes += media.byteLength;
+      capture.lastAppendAt = performance.now();
       return;
     }
     if (!entry.current) {
@@ -239,6 +241,7 @@
     entry.current.chunks.push(copy);
     entry.current.bytes += copy.byteLength;
     capture.bytes += copy.byteLength;
+    capture.lastAppendAt = performance.now();
   }
   if (settings.captureVideo) {
     const sourceProto = window.MediaSource?.prototype;
@@ -1245,75 +1248,6 @@
       label.append(input, document.createTextNode(' ' + text));
       playbackOptions.push(label);
     }
-    const captureBox = document.createElement('details');
-    captureBox.id = 'video-capture';
-    captureBox.open = settings.captureVideo;
-    const captureSummary = document.createElement('summary');
-    captureSummary.textContent = '동영상 저장';
-    const captureLabel = document.createElement('label');
-    const captureToggle = document.createElement('input');
-    captureToggle.type = 'checkbox';
-    captureToggle.checked = settings.captureVideo;
-    captureToggle.setAttribute('aria-label', '동영상 저장용 재생 데이터 수집');
-    captureToggle.dataset.option = 'captureVideo';
-    captureLabel.append(captureToggle,
-        document.createTextNode(' 동영상 저장용 재생 데이터 수집 (변경 시 새로고침)'));
-    captureToggle.addEventListener('change', () => {
-      settings.captureVideo = captureToggle.checked;
-      save();
-      location.reload();
-    });
-    const mergeLabel = document.createElement('label');
-    const mergeToggle = document.createElement('input');
-    mergeToggle.type = 'checkbox';
-    mergeToggle.checked = settings.mergeAV;
-    mergeToggle.setAttribute('aria-label', '저장 시 영상·오디오 자동 합치기');
-    mergeToggle.dataset.option = 'mergeAV';
-    mergeLabel.append(mergeToggle, document.createTextNode(' 저장 시 영상·오디오 자동 합치기'));
-    const captureState = document.createElement('p');
-    captureState.id = 'capture-state';
-    captureState.setAttribute('aria-live', 'polite');
-    const captureMessage = document.createElement('p');
-    captureMessage.setAttribute('aria-live', 'polite');
-    let saveVideoButton;
-    const syncSaveLabel = () => {
-      saveVideoButton.textContent = settings.mergeAV ? '동영상 저장 (영상+오디오)' : '영상 저장';
-    };
-    mergeToggle.addEventListener('change', () => {
-      settings.mergeAV = mergeToggle.checked;
-      save();
-      syncSaveLabel();
-    });
-    const captureActions = document.createElement('div');
-    captureActions.className = 'actions';
-    for (const [kind, text] of [['video', '영상 저장'], ['audio', '오디오 저장']]) {
-      const saveButton = document.createElement('button');
-      saveButton.type = 'button';
-      saveButton.id = `save-${kind}`;
-      saveButton.textContent = text;
-      saveButton.addEventListener('click', () => {
-        captureMessage.textContent = kind === 'video' && settings.mergeAV ? '합치는 중…' : '';
-        // Let the status paint before a potentially long synchronous merge.
-        setTimeout(() => { captureMessage.textContent = saveCapture(kind); }, 30);
-      });
-      captureActions.append(saveButton);
-      if (kind === 'video') saveVideoButton = saveButton;
-    }
-    const resetCaptureButton = document.createElement('button');
-    resetCaptureButton.type = 'button';
-    resetCaptureButton.id = 'reset-capture';
-    resetCaptureButton.textContent = '수집 초기화';
-    resetCaptureButton.addEventListener('click', () => {
-      resetCapture();
-      captureMessage.textContent = '수집한 데이터를 지웠습니다.';
-      tick();
-    });
-    captureActions.append(resetCaptureButton);
-    syncSaveLabel();
-    const captureNote = document.createElement('p');
-    captureNote.textContent = '플레이어가 받은 원본 데이터를 그대로 저장하며 자동 합치기를 켜면 재인코딩 없이 한 파일(WebM 또는 MP4)로 묶고, 끄거나 합칠 수 없는 조합이면 영상·오디오를 별도 파일로 저장합니다. 전체를 저장하려면 끝까지 재생하세요. 광고·DRM 보호 영상은 저장하지 않고, 최대 2GB까지 메모리에 보관합니다. 저장 권한이 있는 영상만 저장하세요.';
-    captureBox.append(captureSummary, captureLabel, mergeLabel, captureState, captureActions,
-        captureMessage, captureNote);
     const note = document.createElement('p');
     note.textContent = '자동 클릭은 활성화된 건너뛰기 버튼을 0~1.3초 무작위 대기 후 누릅니다. 버튼이 없는 광고는 재생됩니다. 강제 이동은 재생에 영향을 줄 수 있습니다. 팝업 숨김은 영상 위 배너·스폰서 카드·프로모션 팝업을 화면에서만 숨깁니다. 설정은 이 사이트에 저장됩니다.';
     const state = document.createElement('p');
@@ -1381,12 +1315,268 @@
     const actions = document.createElement('div');
     actions.className = 'actions';
     actions.append(exportButton, clearRecords);
-    section.append(heading, label, adsLabel, ...playbackOptions, note, captureBox, statistics, state,
+    const openSave = document.createElement('button');
+    openSave.type = 'button';
+    openSave.id = 'open-save-panel';
+    openSave.textContent = '동영상 저장 창 열기 (Alt+Shift+S)';
+    openSave.addEventListener('click', () => setSavePanel('open'));
+    const saveActions = document.createElement('div');
+    saveActions.className = 'actions';
+    saveActions.append(openSave);
+    section.append(heading, label, adsLabel, ...playbackOptions, note, saveActions, statistics, state,
         diagnosticLabel, recent, actions, diagnosticNote);
     shadow.append(style, section, button);
     document.body.append(host);
     ui = { host, button, section, state, statisticNodes, recentList, recentEmpty,
-      recentSignature: '', captureState };
+      recentSignature: '' };
+  }
+  // ---- Separate video-save popup with live status ----
+  let savePanel;
+  function setSavePanel(mode) {
+    settings.savePanel = mode;
+    save();
+    mountSavePanel();
+    if (!savePanel) return;
+    savePanel.host.hidden = mode === 'closed';
+    savePanel.body.hidden = mode !== 'open';
+    savePanel.summary.hidden = mode !== 'mini';
+    savePanel.minimize.textContent = mode === 'mini' ? '▢' : '–';
+    savePanel.minimize.setAttribute('aria-label', mode === 'mini' ? '펼치기' : '최소화');
+    savePanel.minimize.title = savePanel.minimize.getAttribute('aria-label');
+    if (mode !== 'closed') renderSavePanel();
+  }
+  function mountSavePanel() {
+    if (!document.body || window !== window.top) return;
+    if (savePanel) {
+      if (!savePanel.host.isConnected) document.body.append(savePanel.host);
+      return;
+    }
+    const host = document.createElement('div');
+    host.id = 'simpbrowser-video-save';
+    host.hidden = settings.savePanel === 'closed';
+    const shadow = host.attachShadow({ mode: 'open' });
+    const style = document.createElement('style');
+    style.textContent = `
+      :host([hidden]) { display:none !important; }
+      :host { position:fixed; left:18px; bottom:88px; z-index:2147483646;
+        font:13px/1.5 system-ui,sans-serif; color:#f1f5f9; color-scheme:dark; }
+      [hidden] { display:none !important; }
+      .panel { width:330px; max-width:calc(100vw - 36px); max-height:calc(100vh - 120px);
+        overflow-y:auto; box-sizing:border-box; background:#14202c; border:1px solid #426579;
+        border-radius:14px; box-shadow:0 8px 30px #0007; }
+      header { display:flex; align-items:center; gap:8px; padding:10px 10px 10px 14px; }
+      h2 { flex:1; font-size:15px; margin:0; }
+      .icon { width:28px; height:28px; padding:0; border-radius:8px; font-size:15px; line-height:1; }
+      button,input { font:inherit; } button { cursor:pointer; padding:7px 11px; background:#172432;
+        color:inherit; border:1px solid #426579; border-radius:10px; }
+      button:disabled { opacity:.45; cursor:default; }
+      button.primary { background:#1d5f58; border-color:#3fa497; }
+      :focus-visible { outline:2px solid #74d3c8; } input { accent-color:#74d3c8; }
+      .body { padding:0 14px 14px; } .summary { padding:0 14px 12px; color:#bccbd6; }
+      .state { display:flex; align-items:center; gap:8px; font-weight:600; margin:2px 0 10px; }
+      .dot { width:9px; height:9px; border-radius:50%; background:#7b8b97; flex:none; }
+      .dot[data-tone="ok"] { background:#4ade80; box-shadow:0 0 0 3px #4ade8033; }
+      .dot[data-tone="idle"] { background:#60a5fa; } .dot[data-tone="warn"] { background:#fbbf24; }
+      .dot[data-tone="error"] { background:#f87171; }
+      .bar { height:8px; border-radius:4px; background:#24384a; overflow:hidden; }
+      .bar > div { height:100%; width:0; background:linear-gradient(90deg,#3fa497,#74d3c8);
+        transition:width .4s; }
+      .progress { display:flex; justify-content:space-between; font-size:12px; color:#bccbd6;
+        margin:5px 0 10px; font-variant-numeric:tabular-nums; }
+      dl { display:grid; grid-template-columns:auto 1fr; gap:4px 12px; margin:0 0 10px; }
+      dt { color:#bccbd6; } dd { margin:0; text-align:right; font-variant-numeric:tabular-nums;
+        color:#8fe3d8; font-weight:600; overflow-wrap:anywhere; }
+      label { display:block; margin:8px 0; }
+      .actions { display:flex; flex-wrap:wrap; gap:6px; margin-top:10px; }
+      .message { min-height:1.5em; margin:10px 0 0; color:#e2e8f0; }
+      .note { color:#93a5b3; margin:10px 0 0; font-size:11.5px; }
+    `;
+    const panel = document.createElement('section');
+    panel.className = 'panel';
+    panel.setAttribute('aria-label', 'SimpBrowser 동영상 저장');
+    const header = document.createElement('header');
+    const headerDot = document.createElement('span');
+    headerDot.className = 'dot';
+    const title = document.createElement('h2');
+    title.textContent = '동영상 저장';
+    const minimize = document.createElement('button');
+    minimize.type = 'button';
+    minimize.className = 'icon';
+    minimize.id = 'save-minimize';
+    minimize.addEventListener('click', () => setSavePanel(settings.savePanel === 'mini' ? 'open' : 'mini'));
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.className = 'icon';
+    close.id = 'save-close';
+    close.textContent = '×';
+    close.title = '닫기 (Alt+Shift+S)';
+    close.setAttribute('aria-label', '닫기');
+    close.addEventListener('click', () => setSavePanel('closed'));
+    header.append(headerDot, title, minimize, close);
+    const summary = document.createElement('div');
+    summary.className = 'summary';
+    summary.id = 'save-summary';
+    summary.setAttribute('aria-live', 'polite');
+    const body = document.createElement('div');
+    body.className = 'body';
+    const state = document.createElement('div');
+    state.className = 'state';
+    const stateDot = document.createElement('span');
+    stateDot.className = 'dot';
+    const stateText = document.createElement('span');
+    stateText.id = 'save-state';
+    stateText.setAttribute('aria-live', 'polite');
+    state.append(stateDot, stateText);
+    const bar = document.createElement('div');
+    bar.className = 'bar';
+    bar.setAttribute('role', 'progressbar');
+    bar.setAttribute('aria-label', '확보 구간');
+    bar.setAttribute('aria-valuemin', '0');
+    bar.setAttribute('aria-valuemax', '100');
+    const fill = document.createElement('div');
+    bar.append(fill);
+    const progress = document.createElement('div');
+    progress.className = 'progress';
+    const progressPercent = document.createElement('span');
+    progressPercent.id = 'save-coverage';
+    const progressTime = document.createElement('span');
+    progress.append(progressPercent, progressTime);
+    const values = document.createElement('dl');
+    const valueNodes = {};
+    for (const [id, text] of [['video', '영상'], ['audio', '오디오'], ['output', '저장 형식']]) {
+      const term = document.createElement('dt');
+      term.textContent = text;
+      const value = document.createElement('dd');
+      value.id = `save-${id}-info`;
+      values.append(term, value);
+      valueNodes[id] = value;
+    }
+    const option = (name, text, onChange) => {
+      const label = document.createElement('label');
+      const input = document.createElement('input');
+      input.type = 'checkbox';
+      input.checked = settings[name];
+      input.dataset.option = name;
+      input.setAttribute('aria-label', text);
+      input.addEventListener('change', () => { settings[name] = input.checked; save(); onChange(); });
+      label.append(input, document.createTextNode(' ' + text));
+      return label;
+    };
+    const message = document.createElement('p');
+    message.className = 'message';
+    message.id = 'save-message';
+    message.setAttribute('aria-live', 'polite');
+    const actions = document.createElement('div');
+    actions.className = 'actions';
+    const buttons = {};
+    for (const [kind, text] of [['video', '영상 저장'], ['audio', '오디오 저장']]) {
+      const saveButton = document.createElement('button');
+      saveButton.type = 'button';
+      saveButton.id = `save-${kind}`;
+      saveButton.textContent = text;
+      if (kind === 'video') saveButton.className = 'primary';
+      saveButton.addEventListener('click', () => {
+        const merging = kind === 'video' && settings.mergeAV;
+        message.textContent = merging ? '영상과 오디오를 합치는 중…' : '파일을 준비하는 중…';
+        busy = true;
+        renderSavePanel();
+        // Let the status paint before a potentially long synchronous merge.
+        setTimeout(() => {
+          try { message.textContent = saveCapture(kind); }
+          finally { busy = false; renderSavePanel(); }
+        }, 30);
+      });
+      actions.append(saveButton);
+      buttons[kind] = saveButton;
+    }
+    const reset = document.createElement('button');
+    reset.type = 'button';
+    reset.id = 'reset-capture';
+    reset.textContent = '수집 초기화';
+    reset.addEventListener('click', () => {
+      resetCapture();
+      message.textContent = '수집한 데이터를 지웠습니다.';
+      renderSavePanel();
+    });
+    actions.append(reset);
+    const note = document.createElement('p');
+    note.className = 'note';
+    note.textContent = '플레이어가 받은 원본 데이터를 그대로 저장합니다(재인코딩 없음). 전체를 저장하려면 끝까지 재생하세요. 광고·DRM 보호 영상은 저장하지 않으며 최대 2GB까지 메모리에 보관합니다. 저장 권한이 있는 영상만 저장하세요.';
+    let busy = false;
+    body.append(state, bar, progress, values,
+        option('captureVideo', '재생 데이터 수집 (변경 시 새로고침)', () => location.reload()),
+        option('mergeAV', '저장 시 영상·오디오 자동 합치기', () => renderSavePanel()),
+        actions, message, note);
+    panel.append(header, summary, body);
+    shadow.append(style, panel);
+    shadow.addEventListener('keydown', event => {
+      if (event.key === 'Escape') setSavePanel('mini');
+    });
+    document.body.append(host);
+    savePanel = { host, body, summary, minimize, headerDot, stateDot, stateText, fill, bar,
+      progressPercent, progressTime, valueNodes, buttons, isBusy: () => busy };
+    setSavePanel(settings.savePanel);
+  }
+  function formatTime(seconds) {
+    if (!Number.isFinite(seconds) || seconds < 0) return '--:--';
+    const total = Math.floor(seconds);
+    const hours = Math.floor(total / 3600);
+    const minutes = Math.floor(total / 60) % 60;
+    const rest = String(total % 60).padStart(2, '0');
+    return hours ? `${hours}:${String(minutes).padStart(2, '0')}:${rest}` : `${minutes}:${rest}`;
+  }
+  function captureState() {
+    const video = bestCaptureGroup('video');
+    const audio = bestCaptureGroup('audio');
+    const media = document.querySelector('#movie_player video');
+    if (!settings.captureVideo) return ['off', '수집 꺼짐 · 아래에서 켜면 새로고침 후 수집합니다'];
+    if (capture.protected || media?.mediaKeys) return ['error', 'DRM 보호 영상 · 저장할 수 없습니다'];
+    if (savePanel?.isBusy()) return ['warn', '파일 준비 중…'];
+    if (capture.full) return ['warn', '2GB 한도 도달 · 수집을 멈췄습니다'];
+    if (wasAd) return ['warn', '광고 재생 중 · 수집 일시 중지'];
+    if (!video?.bytes && !audio?.bytes) return ['idle', '재생을 기다리는 중'];
+    if (performance.now() - capture.lastAppendAt < 2500) return ['ok', '수집 중'];
+    if (media && !media.paused && !media.ended) return ['idle', '재생 중 · 버퍼 대기'];
+    return ['idle', media?.ended ? '재생 완료 · 저장할 수 있습니다' : '일시 정지 · 저장할 수 있습니다'];
+  }
+  function outputFormat(video, audio) {
+    if (!video?.bytes) return '데이터 없음';
+    if (!settings.mergeAV) return '영상·오디오 별도 파일';
+    if (!audio?.bytes) return '영상만 (오디오 없음)';
+    const videoWebm = video.mime.endsWith('/webm');
+    const audioWebm = audio.mime.endsWith('/webm');
+    if (videoWebm && audioWebm) return '한 파일 · WebM';
+    if (!videoWebm) return '한 파일 · MP4';
+    return '별도 파일 (WebM+MP4 조합)';
+  }
+  function renderSavePanel() {
+    if (!savePanel) return;
+    const set = (node, text) => { if (node.textContent !== text) node.textContent = text; };
+    const megabytes = bytes => bytes >= 1073741824 ? (bytes / 1073741824).toFixed(2) + 'GB' :
+        bytes >= 1048576 ? (bytes / 1048576).toFixed(1) + 'MB' : Math.ceil(bytes / 1024) + 'KB';
+    const video = bestCaptureGroup('video');
+    const audio = bestCaptureGroup('audio');
+    const media = document.querySelector('#movie_player video');
+    const duration = media?.duration;
+    const coverage = Math.round(captureCoverage('video', duration) * 100);
+    const [tone, text] = captureState();
+    savePanel.headerDot.dataset.tone = tone;
+    savePanel.stateDot.dataset.tone = tone;
+    set(savePanel.stateText, text);
+    savePanel.fill.style.width = `${coverage}%`;
+    savePanel.bar.setAttribute('aria-valuenow', String(coverage));
+    set(savePanel.progressPercent, `확보 구간 ${coverage}%`);
+    set(savePanel.progressTime, `${formatTime(media?.currentTime)} / ${formatTime(duration)}`);
+    const describe = group => group?.bytes ? `${megabytes(group.bytes)} · ${group.mime.split('/')[1].toUpperCase()}` : '없음';
+    set(savePanel.valueNodes.video, describe(video));
+    set(savePanel.valueNodes.audio, describe(audio));
+    set(savePanel.valueNodes.output, outputFormat(video, audio));
+    set(savePanel.buttons.video, settings.mergeAV ? '동영상 저장 (영상+오디오)' : '영상 저장');
+    const busy = savePanel.isBusy();
+    savePanel.buttons.video.disabled = busy;
+    savePanel.buttons.audio.disabled = busy;
+    set(savePanel.summary, settings.captureVideo ?
+        `${text} · ${coverage}% · ${megabytes(capture.bytes)}` : text);
   }
   function renderStatistics() {
     for (const [id, node] of ui.statisticNodes) {
@@ -1418,22 +1608,13 @@
       ui.recentList.append(item);
     }
   }
-  function renderCapture() {
-    const megabytes = bytes => (bytes / 1048576).toFixed(1) + 'MB';
-    const duration = document.querySelector('#movie_player video')?.duration;
-    const text = !settings.captureVideo ? '수집이 꺼져 있습니다. 켜면 새로고침 후 재생한 부분부터 수집합니다.' :
-        capture.protected ? '보호된(DRM) 영상이라 저장할 수 없습니다.' :
-        `영상 ${megabytes(bestCaptureGroup('video')?.bytes || 0)} · 오디오 ${megabytes(bestCaptureGroup('audio')?.bytes || 0)}` +
-        ` · 확보 구간 ${Math.round(captureCoverage('video', duration) * 100)}%` +
-        (capture.full ? ' · 2GB 한도 도달' : '');
-    if (ui.captureState.textContent !== text) ui.captureState.textContent = text;
-  }
   function tick() {
     scheduled = false;
     syncPolicy();
     installStyle();
     syncPopupStyle();
     mountUi();
+    mountSavePanel();
     const player = document.querySelector('#movie_player, #player-container .html5-video-player');
     if (player) {
       const ad = adActive(player);
@@ -1455,9 +1636,9 @@
         const active = qualities.find(([id]) => id === currentQuality)?.[1] || '플레이어 대기 중';
         const text = `현재 ${active} · 광고 요청 차단 ${stats.blockedRequests + stats.nativeBlockedRequests}건`;
         if (ui.state.textContent !== text) ui.state.textContent = text;
-        renderCapture();
       }
     }
+    if (savePanel) renderSavePanel();
   }
   function schedule() {
     if (scheduled) return;
@@ -1515,6 +1696,11 @@
       save();
       mountUi();
       if (ui) ui.host.hidden = !settings.showControls;
+      event.preventDefault();
+    }
+    if (event.altKey && event.shiftKey && !event.ctrlKey && !event.metaKey &&
+        event.code === 'KeyS' && !event.repeat && window === window.top) {
+      setSavePanel(settings.savePanel === 'closed' ? 'open' : 'closed');
       event.preventDefault();
     }
   });
