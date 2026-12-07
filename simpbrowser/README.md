@@ -1,7 +1,7 @@
 # SimpBrowser 0.6.0
 
 Chromium 160.0.8156.0 fork with YouTube quality controls and independent ad options.
-The bundled module is v10 (small popup ad hiding, opt-in video saving in a separate status popup with lossless A/V merge). See [YOUTUBE.md](YOUTUBE.md) for usage and diagnostics.
+The bundled YouTube module is v11 (small popup ad hiding). Video saving is a site-wide module for every HTTP(S) site; see [VIDEO-SAVE.md](VIDEO-SAVE.md). See [YOUTUBE.md](YOUTUBE.md) for usage and diagnostics.
 
 Default options: official skip-button automation on; request/data blocking, muting,
 and forced seeking off. Auto-skip waits a fresh random 0–1.3 seconds and uses a
