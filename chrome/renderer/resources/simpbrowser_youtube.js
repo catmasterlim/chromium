@@ -13,7 +13,7 @@
           domain => host === domain || host.endsWith('.' + domain))) return;
   const key = Symbol.for('simpbrowser.youtube.v1');
   if (window[key]) return;
-  const moduleVersion = 6;
+  const moduleVersion = 7;
 
   const storageKey = 'simpbrowser.youtube.settings.v1';
   const qualities = [
@@ -26,14 +26,15 @@
   ];
   const heights = new Map(qualities.map(([id, , height]) => [id, height]));
   let settings = { quality: 'hd1080', ads: false, autoSkip: true, muteAds: false,
-    forceSeek: false, adOptionsVersion: 1, showControls: false, diagnostics: true };
+    forceSeek: false, hidePopups: true, adOptionsVersion: 1, showControls: false,
+    diagnostics: true };
   try {
     const saved = JSON.parse(localStorage.getItem(storageKey));
     if (saved && heights.has(saved.quality)) settings.quality = saved.quality;
     // Older profiles bundled blocking, seeking and muting under one switch.
     // Keep their quality/UI preferences, but require opting into those actions.
     if (saved?.adOptionsVersion === 1) {
-      for (const name of ['ads', 'autoSkip', 'muteAds', 'forceSeek']) {
+      for (const name of ['ads', 'autoSkip', 'muteAds', 'forceSeek', 'hidePopups']) {
         if (typeof saved[name] === 'boolean') settings[name] = saved[name];
       }
     }
@@ -99,7 +100,8 @@
     return { version: 1, scope: 'youtube-ad-diagnostics', enabled: settings.diagnostics,
       moduleVersion,
       settings: { ads: settings.ads, autoSkip: settings.autoSkip, muteAds: settings.muteAds,
-        forceSeek: settings.forceSeek, quality: settings.quality },
+        forceSeek: settings.forceSeek, hidePopups: settings.hidePopups,
+        quality: settings.quality },
       counters: { ...stats }, events: events.map(event => ({ ...event })) };
   }
   function clearDiagnostics() {
@@ -139,6 +141,7 @@
   let scheduled = false;
   let ui;
   let sheet;
+  let popupSheet;
   const status = () => ({ version: moduleVersion, nativeSkip: typeof simpbrowserNativeClick === 'function',
     ...settings, selectedQuality,
     currentQuality, ...stats });
@@ -338,6 +341,41 @@
       sheet.replaceSync(adCss);
       document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
     } catch { sheet = null; }
+  }
+  // Small promotional popups: in-player overlay banners, companion cards,
+  // product/sponsor badges and Premium/promo mealbars. Hiding is purely
+  // cosmetic: no requests, player data or playback state are changed.
+  const popupCss = `
+    .ytp-ad-overlay-container, .ytp-ad-overlay-slot, .ytp-ad-overlay-image,
+    .ytp-ad-text-overlay, .ytp-ad-image-overlay, .ytp-ad-overlay-ad-info-dialog-container,
+    .ytp-suggested-action, .ytp-featured-product, .ytp-paid-content-overlay,
+    ytd-companion-slot-renderer, ytd-action-companion-ad-renderer,
+    ytd-player-legacy-desktop-watch-ads-renderer, #player-ads,
+    ytd-engagement-panel-section-list-renderer[target-id="engagement-panel-ads"],
+    ytd-mealbar-promo-renderer, yt-mealbar-promo-renderer,
+    tp-yt-paper-dialog:has(> ytd-mealbar-promo-renderer),
+    ytd-popup-container tp-yt-paper-dialog:has(ytd-mealbar-promo-renderer),
+    ytd-banner-promo-renderer, ytd-statement-banner-renderer,
+    ytd-primetime-promo-renderer, ytd-brand-video-singleton-renderer,
+    ytm-companion-ad-renderer, ytm-promoted-sparkles-web-renderer,
+    ytm-mealbar-promo-renderer, ytm-paid-content-overlay-renderer
+      { display: none !important; }
+  `;
+  function syncPopupStyle() {
+    if (!popupSheet) {
+      if (!settings.hidePopups) return;
+      try {
+        popupSheet = new CSSStyleSheet();
+        popupSheet.replaceSync(popupCss);
+      } catch { popupSheet = null; return; }
+    }
+    const adopted = document.adoptedStyleSheets;
+    const present = adopted.includes(popupSheet);
+    if (settings.hidePopups && !present) {
+      document.adoptedStyleSheets = [...adopted, popupSheet];
+    } else if (!settings.hidePopups && present) {
+      document.adoptedStyleSheets = adopted.filter(item => item !== popupSheet);
+    }
   }
   function desiredQuality(levels) {
     const available = levels.filter(id => heights.has(id) && id !== 'auto')
@@ -605,6 +643,7 @@
       ['autoSkip', '공식 건너뛰기 버튼 자동 클릭'],
       ['muteAds', '광고 재생 중 음소거'],
       ['forceSeek', '광고 끝으로 강제 이동'],
+      ['hidePopups', '작은 팝업 광고 숨김'],
     ]) {
       const label = document.createElement('label');
       const input = document.createElement('input');
@@ -622,7 +661,7 @@
       playbackOptions.push(label);
     }
     const note = document.createElement('p');
-    note.textContent = '자동 클릭은 활성화된 건너뛰기 버튼을 0~1.3초 무작위 대기 후 누릅니다. 버튼이 없는 광고는 재생됩니다. 강제 이동은 재생에 영향을 줄 수 있습니다. 설정은 이 사이트에 저장됩니다.';
+    note.textContent = '자동 클릭은 활성화된 건너뛰기 버튼을 0~1.3초 무작위 대기 후 누릅니다. 버튼이 없는 광고는 재생됩니다. 강제 이동은 재생에 영향을 줄 수 있습니다. 팝업 숨김은 영상 위 배너·스폰서 카드·프로모션 팝업을 화면에서만 숨깁니다. 설정은 이 사이트에 저장됩니다.';
     const state = document.createElement('p');
     state.setAttribute('aria-live', 'polite');
     const button = document.createElement('button');
@@ -729,6 +768,7 @@
     scheduled = false;
     syncPolicy();
     installStyle();
+    syncPopupStyle();
     mountUi();
     const player = document.querySelector('#movie_player, #player-container .html5-video-player');
     if (player) {
