@@ -13,7 +13,7 @@
           domain => host === domain || host.endsWith('.' + domain))) return;
   const key = Symbol.for('simpbrowser.youtube.v1');
   if (window[key]) return;
-  const moduleVersion = 7;
+  const moduleVersion = 9;
 
   const storageKey = 'simpbrowser.youtube.settings.v1';
   const qualities = [
@@ -26,15 +26,15 @@
   ];
   const heights = new Map(qualities.map(([id, , height]) => [id, height]));
   let settings = { quality: 'hd1080', ads: false, autoSkip: true, muteAds: false,
-    forceSeek: false, hidePopups: true, adOptionsVersion: 1, showControls: false,
-    diagnostics: true };
+    forceSeek: false, hidePopups: true, captureVideo: false, mergeAV: true, adOptionsVersion: 1,
+    showControls: false, diagnostics: true };
   try {
     const saved = JSON.parse(localStorage.getItem(storageKey));
     if (saved && heights.has(saved.quality)) settings.quality = saved.quality;
     // Older profiles bundled blocking, seeking and muting under one switch.
     // Keep their quality/UI preferences, but require opting into those actions.
     if (saved?.adOptionsVersion === 1) {
-      for (const name of ['ads', 'autoSkip', 'muteAds', 'forceSeek', 'hidePopups']) {
+      for (const name of ['ads', 'autoSkip', 'muteAds', 'forceSeek', 'hidePopups', 'captureVideo', 'mergeAV']) {
         if (typeof saved[name] === 'boolean') settings[name] = saved[name];
       }
     }
@@ -101,6 +101,7 @@
       moduleVersion,
       settings: { ads: settings.ads, autoSkip: settings.autoSkip, muteAds: settings.muteAds,
         forceSeek: settings.forceSeek, hidePopups: settings.hidePopups,
+        captureVideo: settings.captureVideo, mergeAV: settings.mergeAV,
         quality: settings.quality },
       counters: { ...stats }, events: events.map(event => ({ ...event })) };
   }
@@ -142,9 +143,593 @@
   let ui;
   let sheet;
   let popupSheet;
+  // Video saving: when explicitly enabled (reload required), copies the exact
+  // segments the page appends to MediaSource buffers. Nothing is downloaded
+  // beyond what the player already fetched, and nothing leaves the browser
+  // until the user presses a save button. Segments are grouped by their
+  // initialization segment so quality/format switches do not corrupt a file.
+  const capture = { tracks: [], bytes: 0, limit: 2 * 1024 ** 3, full: false,
+    protected: false, videoId: '' };
+  const captureEntries = new WeakMap();
+  function currentVideoId() {
+    try {
+      const url = new URL(location.href);
+      return url.searchParams.get('v') ||
+          url.pathname.match(/^\/(?:shorts|embed|live)\/([\w-]+)/)?.[1] || url.pathname;
+    } catch { return ''; }
+  }
+  function resetCapture() {
+    for (const entry of capture.tracks) {
+      entry.groups.length = 0;
+      entry.current = null;
+      entry.ranges.length = 0;
+    }
+    capture.bytes = 0;
+    capture.full = false;
+    capture.protected = false;
+    capture.videoId = currentVideoId();
+  }
+  function isInitSegment(bytes) {
+    if (bytes.length < 8) return false;
+    if (bytes[0] === 0x1a && bytes[1] === 0x45 && bytes[2] === 0xdf && bytes[3] === 0xa3) return true;
+    return bytes[4] === 0x66 && bytes[5] === 0x74 && bytes[6] === 0x79 && bytes[7] === 0x70;
+  }
+  // Length of the initialization part of an appended chunk: everything before
+  // the first WebM Cluster or MP4 moof. Players may append init and media together.
+  function initLength(bytes) {
+    if (bytes[0] === 0x1a) {
+      for (let i = 4; i <= bytes.length - 4; i++) {
+        if (bytes[i] === 0x1f && bytes[i + 1] === 0x43 && bytes[i + 2] === 0xb6 && bytes[i + 3] === 0x75) return i;
+      }
+      return bytes.length;
+    }
+    let pos = 0;
+    while (pos + 8 <= bytes.length) {
+      const size = bytes[pos] * 0x1000000 + (bytes[pos + 1] << 16) + (bytes[pos + 2] << 8) + bytes[pos + 3];
+      const type = String.fromCharCode(bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]);
+      if (type === 'moof' || size < 8) return pos;
+      pos += size;
+    }
+    return Math.min(pos, bytes.length);
+  }
+  function sameBytes(a, b) {
+    if (!a || !b || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+    return true;
+  }
+  function mergeRanges(ranges, start, end) {
+    if (!(end > start)) return;
+    ranges.push([start, end]);
+    ranges.sort((a, b) => a[0] - b[0]);
+    const merged = [];
+    for (const range of ranges) {
+      const last = merged[merged.length - 1];
+      if (last && range[0] <= last[1] + 0.05) last[1] = Math.max(last[1], range[1]);
+      else merged.push([...range]);
+    }
+    ranges.splice(0, ranges.length, ...merged);
+  }
+  function captureAppend(entry, data) {
+    if (capture.full || wasAd) return;
+    if (capture.videoId !== currentVideoId()) resetCapture();
+    const view = data instanceof ArrayBuffer ? new Uint8Array(data) :
+        ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : null;
+    if (!view || !view.byteLength) return;
+    if (capture.bytes + view.byteLength > capture.limit) { capture.full = true; return; }
+    const copy = view.slice();
+    if (isInitSegment(copy)) {
+      const init = copy.subarray(0, initLength(copy));
+      entry.current = entry.groups.find(group => sameBytes(group.init, init)) || null;
+      if (!entry.current) {
+        entry.current = { mime: entry.mime, init, chunks: [init], bytes: init.byteLength };
+        entry.groups.push(entry.current);
+        capture.bytes += init.byteLength;
+      }
+      if (init.byteLength === copy.byteLength) return;
+      const media = copy.subarray(init.byteLength);
+      entry.current.chunks.push(media);
+      entry.current.bytes += media.byteLength;
+      capture.bytes += media.byteLength;
+      return;
+    }
+    if (!entry.current) {
+      entry.current = { mime: entry.mime, init: null, chunks: [], bytes: 0 };
+      entry.groups.push(entry.current);
+    }
+    entry.current.chunks.push(copy);
+    entry.current.bytes += copy.byteLength;
+    capture.bytes += copy.byteLength;
+  }
+  if (settings.captureVideo) {
+    const sourceProto = window.MediaSource?.prototype;
+    const nativeAdd = sourceProto?.addSourceBuffer;
+    const nativeAppend = window.SourceBuffer?.prototype.appendBuffer;
+    if (typeof nativeAdd === 'function' && typeof nativeAppend === 'function') {
+      capture.videoId = currentVideoId();
+      sourceProto.addSourceBuffer = function addSourceBuffer(type) {
+        const buffer = Reflect.apply(nativeAdd, this, arguments);
+        try {
+          const mime = String(type).split(';')[0].trim().toLowerCase();
+          const kind = mime.startsWith('video/') ? 'video' : mime.startsWith('audio/') ? 'audio' : '';
+          if (kind) {
+            const entry = { kind, mime, groups: [], current: null, ranges: [] };
+            captureEntries.set(buffer, entry);
+            capture.tracks.push(entry);
+            buffer.addEventListener('updateend', () => {
+              if (!entry.groups.length) return;
+              try {
+                for (let i = 0; i < buffer.buffered.length; i++) {
+                  mergeRanges(entry.ranges, buffer.buffered.start(i), buffer.buffered.end(i));
+                }
+              } catch {}
+            });
+          }
+        } catch {}
+        return buffer;
+      };
+      SourceBuffer.prototype.appendBuffer = function appendBuffer(data) {
+        const entry = captureEntries.get(this);
+        if (entry) { try { captureAppend(entry, data); } catch {} }
+        return Reflect.apply(nativeAppend, this, arguments);
+      };
+      document.addEventListener('encrypted', () => { capture.protected = true; }, true);
+    }
+  }
+  // ---- Lossless audio/video merging (no re-encoding) ----
+  // Supports WebM+WebM -> WebM, MP4+MP4 -> MP4 and MP4 video + WebM Opus
+  // audio -> MP4 (Opus in ISO BMFF). Every function returns null when the
+  // input does not have the expected structure, so callers can fall back to
+  // separate files instead of writing a corrupt merge.
+  const ebml = { header: 0x1a45dfa3, segment: 0x18538067, info: 0x1549a966,
+    tracks: 0x1654ae6b, cluster: 0x1f43b675, trackEntry: 0xae, trackNumber: 0xd7,
+    codecId: 0x86, codecPrivate: 0x63a2, timecode: 0xe7, simpleBlock: 0xa3,
+    blockGroup: 0xa0, block: 0xa1, timecodeScale: 0x2ad7b1, position: 0xa7, prevSize: 0xab };
+  function concatBytes(chunks, total) {
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) { out.set(chunk, offset); offset += chunk.byteLength; }
+    return out;
+  }
+  function partsLength(parts) { return parts.reduce((sum, part) => sum + part.byteLength, 0); }
+  function readVint(bytes, pos, keepMarker) {
+    const first = bytes[pos];
+    if (first === undefined || first === 0) return null;
+    let length = 1;
+    let mask = 0x80;
+    while (!(first & mask)) { length++; mask >>= 1; }
+    if (pos + length > bytes.length) return null;
+    let value = keepMarker ? first : first & (mask - 1);
+    let unknown = (first & (mask - 1)) === mask - 1;
+    for (let i = 1; i < length; i++) {
+      value = value * 256 + bytes[pos + i];
+      if (bytes[pos + i] !== 0xff) unknown = false;
+    }
+    return { value, length, unknown };
+  }
+  function readElement(bytes, pos) {
+    const id = readVint(bytes, pos, true);
+    if (!id || id.length > 4) return null;
+    const size = readVint(bytes, pos + id.length, false);
+    if (!size) return null;
+    const start = pos + id.length + size.length;
+    return { id: id.value, headerStart: pos, start, end: size.unknown ? -1 : start + size.value };
+  }
+  function ebmlChildren(bytes, start, end) {
+    const list = [];
+    let pos = start;
+    while (pos < end) {
+      const element = readElement(bytes, pos);
+      if (!element || element.end < 0 || element.end > end) break;
+      list.push(element);
+      pos = element.end;
+    }
+    return list;
+  }
+  function readUint(bytes, element) {
+    let value = 0;
+    for (let i = element.start; i < element.end; i++) value = value * 256 + bytes[i];
+    return value;
+  }
+  function findPattern(bytes, pattern, from) {
+    outer: for (let i = from; i <= bytes.length - pattern.length; i++) {
+      for (let j = 0; j < pattern.length; j++) if (bytes[i + j] !== pattern[j]) continue outer;
+      return i;
+    }
+    return -1;
+  }
+  const clusterId = [0x1f, 0x43, 0xb6, 0x75];
+  function encodeId(id) {
+    const out = [];
+    for (let value = id; value > 0; value = Math.floor(value / 256)) out.unshift(value % 256);
+    return new Uint8Array(out);
+  }
+  function encodeSize(value) {
+    const out = new Uint8Array(8);
+    let rest = value;
+    for (let i = 7; i > 0; i--) { out[i] = rest % 256; rest = Math.floor(rest / 256); }
+    out[0] = 0x01;
+    return out;
+  }
+  function uintBytes(value) {
+    const out = [];
+    let rest = value;
+    do { out.unshift(rest % 256); rest = Math.floor(rest / 256); } while (rest > 0);
+    return new Uint8Array(out);
+  }
+  function ebmlElement(id, parts) { return [encodeId(id), encodeSize(partsLength(parts)), ...parts]; }
+  function parseWebm(bytes) {
+    const header = readElement(bytes, 0);
+    if (!header || header.id !== ebml.header || header.end < 0) return null;
+    const segment = readElement(bytes, header.end);
+    if (!segment || segment.id !== ebml.segment) return null;
+    const result = { bytes, header: bytes.subarray(0, header.end), info: null, tracks: null,
+      scale: 1000000, clusters: [] };
+    const seen = new Set();
+    let pos = segment.start;
+    while (pos < bytes.length) {
+      const element = readElement(bytes, pos);
+      if (!element) break;
+      let end = element.end;
+      if (end < 0 || end > bytes.length) {
+        if (element.id !== ebml.cluster) break;
+        const next = findPattern(bytes, clusterId, element.start);
+        end = next < 0 ? bytes.length : next;
+      }
+      if (element.id === ebml.info) {
+        result.info = bytes.subarray(element.headerStart, end);
+        for (const child of ebmlChildren(bytes, element.start, end)) {
+          if (child.id === ebml.timecodeScale) result.scale = readUint(bytes, child);
+        }
+      } else if (element.id === ebml.tracks) {
+        result.tracks = { start: element.start, end };
+      } else if (element.id === ebml.cluster) {
+        const time = ebmlChildren(bytes, element.start, end).find(child => child.id === ebml.timecode);
+        const value = time ? readUint(bytes, time) : null;
+        if (value !== null && !seen.has(value)) {
+          seen.add(value);
+          result.clusters.push({ time: value, start: element.start, end });
+        }
+      }
+      pos = end;
+    }
+    result.clusters.sort((a, b) => a.time - b.time);
+    return result;
+  }
+  function webmTrack(parsed) {
+    if (!parsed?.tracks) return null;
+    const entry = ebmlChildren(parsed.bytes, parsed.tracks.start, parsed.tracks.end)
+        .find(child => child.id === ebml.trackEntry);
+    if (!entry) return null;
+    const fields = ebmlChildren(parsed.bytes, entry.start, entry.end);
+    const number = fields.find(field => field.id === ebml.trackNumber);
+    return { fields, number: number ? readUint(parsed.bytes, number) : 1 };
+  }
+  function patchBlock(bytes, element, source, target) {
+    const track = readVint(bytes, element.start, false);
+    if (!track || track.value !== source || source === target) {
+      return bytes.subarray(element.headerStart, element.end);
+    }
+    const copy = bytes.slice(element.headerStart, element.end);
+    const offset = element.start - element.headerStart;
+    copy.fill(0, offset, offset + track.length);
+    copy[offset + track.length - 1] = target;
+    copy[offset] |= 0x80 >> (track.length - 1);
+    return copy;
+  }
+  function clusterParts(bytes, cluster, source, target) {
+    const parts = [];
+    for (const child of ebmlChildren(bytes, cluster.start, cluster.end)) {
+      if (child.id === ebml.position || child.id === ebml.prevSize) continue;
+      if (child.id === ebml.simpleBlock) parts.push(patchBlock(bytes, child, source, target));
+      else if (child.id === ebml.blockGroup) {
+        parts.push(...ebmlElement(ebml.blockGroup, ebmlChildren(bytes, child.start, child.end)
+            .map(item => item.id === ebml.block ? patchBlock(bytes, item, source, target) :
+                bytes.subarray(item.headerStart, item.end))));
+      } else parts.push(bytes.subarray(child.headerStart, child.end));
+    }
+    return ebmlElement(ebml.cluster, parts);
+  }
+  function mergeWebm(videoBytes, audioBytes) {
+    const video = parseWebm(videoBytes);
+    const audio = parseWebm(audioBytes);
+    const videoTrack = webmTrack(video);
+    const audioTrack = webmTrack(audio);
+    if (!videoTrack || !audioTrack || !video.clusters.length || !audio.clusters.length ||
+        video.scale !== audio.scale) return null;
+    const entry = (parsed, track, number) => ebmlElement(ebml.trackEntry, track.fields.flatMap(field =>
+        field.id === ebml.trackNumber ? ebmlElement(ebml.trackNumber, [uintBytes(number)]) :
+            [parsed.bytes.subarray(field.headerStart, field.end)]));
+    const parts = [video.header,
+      new Uint8Array([0x18, 0x53, 0x80, 0x67, 0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff])];
+    if (video.info) parts.push(video.info);
+    parts.push(...ebmlElement(ebml.tracks, [...entry(video, videoTrack, 1), ...entry(audio, audioTrack, 2)]));
+    const clusters = [
+      ...video.clusters.map(cluster => ({ cluster, parsed: video, source: videoTrack.number, target: 1 })),
+      ...audio.clusters.map(cluster => ({ cluster, parsed: audio, source: audioTrack.number, target: 2 })),
+    ].sort((a, b) => a.cluster.time - b.cluster.time || a.target - b.target);
+    for (const item of clusters) {
+      parts.push(...clusterParts(item.parsed.bytes, item.cluster, item.source, item.target));
+    }
+    return { parts, type: 'video/webm', extension: 'webm' };
+  }
+
+  const u32 = (bytes, pos) => bytes[pos] * 0x1000000 + (bytes[pos + 1] << 16) +
+      (bytes[pos + 2] << 8) + bytes[pos + 3];
+  function setU32(bytes, pos, value) {
+    bytes[pos] = value >>> 24; bytes[pos + 1] = (value >>> 16) & 255;
+    bytes[pos + 2] = (value >>> 8) & 255; bytes[pos + 3] = value & 255;
+  }
+  function readBoxes(bytes, start, end) {
+    const list = [];
+    let pos = start;
+    while (pos + 8 <= end) {
+      let size = u32(bytes, pos);
+      let header = 8;
+      if (size === 1) {
+        if (pos + 16 > end) break;
+        size = u32(bytes, pos + 8) * 2 ** 32 + u32(bytes, pos + 12);
+        header = 16;
+      } else if (size === 0) size = end - pos;
+      if (size < header || pos + size > end) break;
+      list.push({ type: String.fromCharCode(...bytes.subarray(pos + 4, pos + 8)),
+        start: pos, content: pos + header, end: pos + size });
+      pos += size;
+    }
+    return list;
+  }
+  const childBox = (bytes, box, type) => box && readBoxes(bytes, box.content, box.end).find(item => item.type === type);
+  function mp4Box(type, parts) {
+    const head = new Uint8Array(8);
+    setU32(head, 0, 8 + partsLength(parts));
+    for (let i = 0; i < 4; i++) head[4 + i] = type.charCodeAt(i);
+    return [head, ...parts];
+  }
+  function fullBox(type, version, flags, payload) {
+    const head = new Uint8Array(4);
+    setU32(head, 0, flags);
+    head[0] = version;
+    return mp4Box(type, [head, ...payload]);
+  }
+  function words(...values) {
+    const out = new Uint8Array(values.length * 4);
+    values.forEach((value, index) => setU32(out, index * 4, value >>> 0));
+    return out;
+  }
+  const flat = parts => concatBytes(parts, partsLength(parts));
+  function trackIdOffset(trak) {
+    const tkhd = childBox(trak, { content: 8, end: trak.length }, 'tkhd');
+    return tkhd ? tkhd.content + (trak[tkhd.content] === 1 ? 20 : 12) : -1;
+  }
+  function withoutChild(box, type) {
+    const kids = readBoxes(box, 8, box.length).filter(item => item.type !== type);
+    return flat(mp4Box(String.fromCharCode(...box.subarray(4, 8)),
+        kids.map(item => box.subarray(item.start, item.end))));
+  }
+  function mp4Track(bytes) {
+    const top = readBoxes(bytes, 0, bytes.length);
+    const ftyp = top.find(item => item.type === 'ftyp');
+    const moov = top.find(item => item.type === 'moov');
+    if (!moov) return null;
+    const kids = readBoxes(bytes, moov.content, moov.end);
+    const mvhd = kids.find(item => item.type === 'mvhd');
+    const traks = kids.filter(item => item.type === 'trak');
+    const trex = childBox(bytes, kids.find(item => item.type === 'mvex'), 'trex');
+    const mdhd = childBox(bytes, childBox(bytes, traks[0], 'mdia'), 'mdhd');
+    if (!mvhd || traks.length !== 1 || !trex || !mdhd) return null;
+    const timescale = u32(bytes, mdhd.content + (bytes[mdhd.content] === 1 ? 20 : 12));
+    if (!timescale) return null;
+    const fragments = [];
+    const seen = new Set();
+    for (let i = 0; i < top.length - 1; i++) {
+      if (top[i].type !== 'moof' || top[i + 1].type !== 'mdat') continue;
+      const moof = top[i];
+      const moofKids = readBoxes(bytes, moof.content, moof.end);
+      const mfhd = moofKids.find(item => item.type === 'mfhd');
+      const trafs = moofKids.filter(item => item.type === 'traf');
+      const tfhd = childBox(bytes, trafs[0], 'tfhd');
+      const tfdt = childBox(bytes, trafs[0], 'tfdt');
+      if (!mfhd || trafs.length !== 1 || !tfhd || !tfdt) return null;
+      if (bytes[tfhd.content + 3] & 1) return null;  // Absolute offsets cannot be moved.
+      const decode = bytes[tfdt.content] === 1 ?
+          u32(bytes, tfdt.content + 4) * 2 ** 32 + u32(bytes, tfdt.content + 8) : u32(bytes, tfdt.content + 4);
+      if (seen.has(decode)) continue;
+      seen.add(decode);
+      fragments.push({ seconds: decode / timescale, moof: bytes.slice(moof.start, moof.end),
+        sequenceOffset: mfhd.content + 4 - moof.start, trackOffset: tfhd.content + 4 - moof.start,
+        mdat: [bytes.subarray(top[i + 1].start, top[i + 1].end)] });
+    }
+    if (!fragments.length) return null;
+    return { ftyp: ftyp && bytes.subarray(ftyp.start, ftyp.end), mvhd: bytes.slice(mvhd.start, mvhd.end),
+      trak: bytes.slice(traks[0].start, traks[0].end), trex: bytes.slice(trex.start, trex.end),
+      movieTimescale: u32(bytes, mvhd.content + (bytes[mvhd.content] === 1 ? 20 : 12)), fragments };
+  }
+  function opusDuration(frame) {
+    if (!frame.length) return 960;
+    const config = frame[0] >> 3;
+    const size = config < 12 ? [480, 960, 1920, 2880][config & 3] :
+        config < 16 ? [480, 960][config & 1] : [120, 240, 480, 960][config & 3];
+    const code = frame[0] & 3;
+    return size * (code === 0 ? 1 : code < 3 ? 2 : (frame[1] & 0x3f) || 1);
+  }
+  // Converts a WebM Opus track into an ISO BMFF track (Opus Sample Entry + dOps).
+  function opusTrack(parsed) {
+    const track = webmTrack(parsed);
+    if (!track) return null;
+    const field = id => track.fields.find(item => item.id === id);
+    const codec = field(ebml.codecId);
+    const privateData = field(ebml.codecPrivate);
+    if (!codec || !privateData ||
+        String.fromCharCode(...parsed.bytes.subarray(codec.start, codec.end)) !== 'A_OPUS') return null;
+    const head = parsed.bytes.subarray(privateData.start, privateData.end);
+    if (head.length < 19 || String.fromCharCode(...head.subarray(0, 8)) !== 'OpusHead') return null;
+    const channels = head[9];
+    const preSkip = head[10] | head[11] << 8;
+    const rate = (head[12] | head[13] << 8 | head[14] << 16 | head[15] << 24) >>> 0;
+    const dOps = new Uint8Array([0, channels, preSkip >> 8, preSkip & 255, rate >>> 24,
+      (rate >>> 16) & 255, (rate >>> 8) & 255, rate & 255, head[17], head[16], head[18],
+      ...(head[18] ? head.subarray(19) : [])]);
+    const sampleEntry = mp4Box('Opus', [new Uint8Array([0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0,
+      0, channels, 0, 16, 0, 0, 0, 0, 0xbb, 0x80, 0, 0]), ...mp4Box('dOps', [dOps])]);
+    const matrix = words(0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x40000000);
+    const trak = flat(mp4Box('trak', [
+      ...fullBox('tkhd', 0, 3, [words(0, 0, 2, 0, 0, 0, 0, 0), new Uint8Array([1, 0, 0, 0]), matrix, words(0, 0)]),
+      ...mp4Box('mdia', [
+        ...fullBox('mdhd', 0, 0, [words(0, 0, 48000, 0), new Uint8Array([0x55, 0xc4, 0, 0])]),
+        ...fullBox('hdlr', 0, 0, [words(0), new Uint8Array([0x73, 0x6f, 0x75, 0x6e]), words(0, 0, 0),
+          new TextEncoder().encode('SoundHandler\0')]),
+        ...mp4Box('minf', [
+          ...fullBox('smhd', 0, 0, [words(0)]),
+          ...mp4Box('dinf', [...fullBox('dref', 0, 0, [words(1), ...fullBox('url ', 0, 1, [])])]),
+          ...mp4Box('stbl', [
+            ...fullBox('stsd', 0, 0, [words(1), ...sampleEntry]),
+            ...fullBox('stts', 0, 0, [words(0)]), ...fullBox('stsc', 0, 0, [words(0)]),
+            ...fullBox('stsz', 0, 0, [words(0, 0)]), ...fullBox('stco', 0, 0, [words(0)]),
+          ]),
+        ]),
+      ]),
+    ]));
+    const trex = flat(fullBox('trex', 0, 0, [words(2, 1, 0, 0, 0)]));
+    const fragments = [];
+    const bytes = parsed.bytes;
+    for (const cluster of parsed.clusters) {
+      const blocks = [];
+      for (const child of ebmlChildren(bytes, cluster.start, cluster.end)) {
+        if (child.id === ebml.simpleBlock) blocks.push(child);
+        else if (child.id === ebml.blockGroup) {
+          blocks.push(...ebmlChildren(bytes, child.start, child.end).filter(item => item.id === ebml.block));
+        }
+      }
+      const frames = [];
+      let first = null;
+      for (const block of blocks) {
+        const number = readVint(bytes, block.start, false);
+        if (!number || number.value !== track.number) continue;
+        const headerEnd = block.start + number.length + 3;
+        if ((bytes[headerEnd - 1] >> 1) & 3) return null;  // Laced Opus blocks are not used by players.
+        const relative = ((bytes[block.start + number.length] << 8) | bytes[block.start + number.length + 1]) << 16 >> 16;
+        if (first === null) first = cluster.time + relative;
+        frames.push(bytes.subarray(headerEnd, block.end));
+      }
+      if (!frames.length) continue;
+      const decode = Math.max(0, Math.round(first * parsed.scale * 48 / 1e6));
+      const samples = frames.flatMap(frame => [opusDuration(frame), frame.byteLength]);
+      const moof = flat(mp4Box('moof', [
+        ...fullBox('mfhd', 0, 0, [words(0)]),
+        ...mp4Box('traf', [
+          ...fullBox('tfhd', 0, 0x20000, [words(2)]),
+          ...fullBox('tfdt', 1, 0, [words(Math.floor(decode / 2 ** 32), decode % 2 ** 32)]),
+          ...fullBox('trun', 0, 0x301, [words(frames.length, 0, ...samples)]),
+        ]),
+      ]));
+      setU32(moof, 84, moof.length + 8);
+      fragments.push({ seconds: decode / 48000, moof, sequenceOffset: 20, trackOffset: 44,
+        mdat: mp4Box('mdat', frames) });
+    }
+    if (!fragments.length) return null;
+    return { ftyp: null, mvhd: null, trak, trex, movieTimescale: 0, fragments };
+  }
+  function mergeMp4(video, audio) {
+    if (!video || !audio) return null;
+    const videoTrak = video.trak.slice();
+    let audioTrak = audio.movieTimescale === video.movieTimescale ? audio.trak.slice() :
+        withoutChild(audio.trak, 'edts');
+    const videoOffset = trackIdOffset(videoTrak);
+    const audioOffset = trackIdOffset(audioTrak);
+    if (videoOffset < 0 || audioOffset < 0) return null;
+    setU32(videoTrak, videoOffset, 1);
+    setU32(audioTrak, audioOffset, 2);
+    const videoTrex = video.trex.slice();
+    const audioTrex = audio.trex.slice();
+    setU32(videoTrex, 12, 1);
+    setU32(audioTrex, 12, 2);
+    const mvhd = video.mvhd.slice();
+    setU32(mvhd, mvhd.length - 4, 3);
+    const parts = [video.ftyp || flat(mp4Box('ftyp', [new TextEncoder().encode('isom'), words(512),
+      new TextEncoder().encode('isomiso6mp41')])),
+    ...mp4Box('moov', [mvhd, videoTrak, audioTrak, ...mp4Box('mvex', [videoTrex, audioTrex])])];
+    const fragments = [
+      ...video.fragments.map(fragment => ({ fragment, track: 1 })),
+      ...audio.fragments.map(fragment => ({ fragment, track: 2 })),
+    ].sort((a, b) => a.fragment.seconds - b.fragment.seconds || a.track - b.track);
+    let sequence = 1;
+    for (const { fragment, track } of fragments) {
+      const moof = fragment.moof.slice();
+      setU32(moof, fragment.sequenceOffset, sequence++);
+      setU32(moof, fragment.trackOffset, track);
+      parts.push(moof, ...fragment.mdat);
+    }
+    return { parts, type: 'video/mp4', extension: 'mp4' };
+  }
+  function mergeCapture(videoGroup, audioGroup) {
+    if (!videoGroup?.init || !audioGroup?.init) return { error: '초기화 데이터가 없어 합칠 수 없습니다' };
+    const video = concatBytes(videoGroup.chunks, videoGroup.bytes);
+    const audio = concatBytes(audioGroup.chunks, audioGroup.bytes);
+    const videoWebm = videoGroup.mime.endsWith('/webm');
+    const audioWebm = audioGroup.mime.endsWith('/webm');
+    let merged = null;
+    try {
+      if (videoWebm && audioWebm) merged = mergeWebm(video, audio);
+      else if (!videoWebm) merged = mergeMp4(mp4Track(video), audioWebm ? opusTrack(parseWebm(audio)) : mp4Track(audio));
+      else return { error: 'WebM 영상과 MP4 오디오 조합은 자동으로 합칠 수 없습니다' };
+    } catch { merged = null; }
+    return merged || { error: '데이터 구조를 해석하지 못했습니다' };
+  }
+  function bestCaptureGroup(kind) {
+    let best = null;
+    for (const entry of capture.tracks) {
+      if (entry.kind !== kind) continue;
+      for (const group of entry.groups) if (!best || group.bytes > best.bytes) best = group;
+    }
+    return best;
+  }
+  function captureCoverage(kind, duration) {
+    if (!Number.isFinite(duration) || duration <= 0) return 0;
+    const ranges = [];
+    for (const entry of capture.tracks) {
+      if (entry.kind === kind) for (const [start, end] of entry.ranges) mergeRanges(ranges, start, end);
+    }
+    const covered = ranges.reduce((sum, [start, end]) =>
+        sum + Math.max(0, Math.min(end, duration) - Math.max(start, 0)), 0);
+    return Math.max(0, Math.min(1, covered / duration));
+  }
+  function captureFileName(kind, mime, extension) {
+    const title = document.title.replace(/^\(\d+\)\s*/, '').replace(/\s*-\s*YouTube\s*$/i, '')
+        .replace(/[\\/:*?"<>|\u0000-\u001f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120) ||
+        'youtube-video';
+    if (extension) return `${title}.${extension}`;
+    const suffix = mime === 'audio/mp4' ? 'm4a' : mime.endsWith('/mp4') ? 'mp4' : 'webm';
+    return `${title}.${kind}.${suffix}`;
+  }
+  function saveCapture(kind) {
+    const video = document.querySelector('#movie_player video, video');
+    if (capture.protected || video?.mediaKeys) return '보호된(DRM) 영상은 저장할 수 없습니다.';
+    const group = bestCaptureGroup(kind);
+    if (!group?.bytes) return kind === 'video' ? '수집된 영상 데이터가 없습니다.' : '수집된 오디오 데이터가 없습니다.';
+    const download = (parts, type, name) => {
+      const url = URL.createObjectURL(new Blob(parts, { type }));
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = name;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+      return name;
+    };
+    let reason = '';
+    if (kind === 'video' && settings.mergeAV) {
+      const audio = bestCaptureGroup('audio');
+      const merged = audio?.bytes ? mergeCapture(group, audio) : { error: '수집된 오디오가 없습니다' };
+      if (merged.parts) {
+        return `${download(merged.parts, merged.type, captureFileName('', '', merged.extension))} (영상+오디오) 저장을 시작했습니다.`;
+      }
+      reason = `합치지 못했습니다(${merged.error}). 영상만 저장합니다. 오디오는 '오디오 저장'으로 받으세요. `;
+    }
+    return reason + `${download(group.chunks, group.mime, captureFileName(kind, group.mime))} 저장을 시작했습니다.`;
+  }
   const status = () => ({ version: moduleVersion, nativeSkip: typeof simpbrowserNativeClick === 'function',
     ...settings, selectedQuality,
-    currentQuality, ...stats });
+    currentQuality, ...stats, captureBytes: capture.bytes,
+    captureVideoBytes: bestCaptureGroup('video')?.bytes || 0,
+    captureAudioBytes: bestCaptureGroup('audio')?.bytes || 0 });
   Object.defineProperty(window, key, {
     value: Object.freeze({ getStatus: status, getDiagnostics: diagnostics }), configurable: false,
   });
@@ -660,6 +1245,75 @@
       label.append(input, document.createTextNode(' ' + text));
       playbackOptions.push(label);
     }
+    const captureBox = document.createElement('details');
+    captureBox.id = 'video-capture';
+    captureBox.open = settings.captureVideo;
+    const captureSummary = document.createElement('summary');
+    captureSummary.textContent = '동영상 저장';
+    const captureLabel = document.createElement('label');
+    const captureToggle = document.createElement('input');
+    captureToggle.type = 'checkbox';
+    captureToggle.checked = settings.captureVideo;
+    captureToggle.setAttribute('aria-label', '동영상 저장용 재생 데이터 수집');
+    captureToggle.dataset.option = 'captureVideo';
+    captureLabel.append(captureToggle,
+        document.createTextNode(' 동영상 저장용 재생 데이터 수집 (변경 시 새로고침)'));
+    captureToggle.addEventListener('change', () => {
+      settings.captureVideo = captureToggle.checked;
+      save();
+      location.reload();
+    });
+    const mergeLabel = document.createElement('label');
+    const mergeToggle = document.createElement('input');
+    mergeToggle.type = 'checkbox';
+    mergeToggle.checked = settings.mergeAV;
+    mergeToggle.setAttribute('aria-label', '저장 시 영상·오디오 자동 합치기');
+    mergeToggle.dataset.option = 'mergeAV';
+    mergeLabel.append(mergeToggle, document.createTextNode(' 저장 시 영상·오디오 자동 합치기'));
+    const captureState = document.createElement('p');
+    captureState.id = 'capture-state';
+    captureState.setAttribute('aria-live', 'polite');
+    const captureMessage = document.createElement('p');
+    captureMessage.setAttribute('aria-live', 'polite');
+    let saveVideoButton;
+    const syncSaveLabel = () => {
+      saveVideoButton.textContent = settings.mergeAV ? '동영상 저장 (영상+오디오)' : '영상 저장';
+    };
+    mergeToggle.addEventListener('change', () => {
+      settings.mergeAV = mergeToggle.checked;
+      save();
+      syncSaveLabel();
+    });
+    const captureActions = document.createElement('div');
+    captureActions.className = 'actions';
+    for (const [kind, text] of [['video', '영상 저장'], ['audio', '오디오 저장']]) {
+      const saveButton = document.createElement('button');
+      saveButton.type = 'button';
+      saveButton.id = `save-${kind}`;
+      saveButton.textContent = text;
+      saveButton.addEventListener('click', () => {
+        captureMessage.textContent = kind === 'video' && settings.mergeAV ? '합치는 중…' : '';
+        // Let the status paint before a potentially long synchronous merge.
+        setTimeout(() => { captureMessage.textContent = saveCapture(kind); }, 30);
+      });
+      captureActions.append(saveButton);
+      if (kind === 'video') saveVideoButton = saveButton;
+    }
+    const resetCaptureButton = document.createElement('button');
+    resetCaptureButton.type = 'button';
+    resetCaptureButton.id = 'reset-capture';
+    resetCaptureButton.textContent = '수집 초기화';
+    resetCaptureButton.addEventListener('click', () => {
+      resetCapture();
+      captureMessage.textContent = '수집한 데이터를 지웠습니다.';
+      tick();
+    });
+    captureActions.append(resetCaptureButton);
+    syncSaveLabel();
+    const captureNote = document.createElement('p');
+    captureNote.textContent = '플레이어가 받은 원본 데이터를 그대로 저장하며 자동 합치기를 켜면 재인코딩 없이 한 파일(WebM 또는 MP4)로 묶고, 끄거나 합칠 수 없는 조합이면 영상·오디오를 별도 파일로 저장합니다. 전체를 저장하려면 끝까지 재생하세요. 광고·DRM 보호 영상은 저장하지 않고, 최대 2GB까지 메모리에 보관합니다. 저장 권한이 있는 영상만 저장하세요.';
+    captureBox.append(captureSummary, captureLabel, mergeLabel, captureState, captureActions,
+        captureMessage, captureNote);
     const note = document.createElement('p');
     note.textContent = '자동 클릭은 활성화된 건너뛰기 버튼을 0~1.3초 무작위 대기 후 누릅니다. 버튼이 없는 광고는 재생됩니다. 강제 이동은 재생에 영향을 줄 수 있습니다. 팝업 숨김은 영상 위 배너·스폰서 카드·프로모션 팝업을 화면에서만 숨깁니다. 설정은 이 사이트에 저장됩니다.';
     const state = document.createElement('p');
@@ -727,12 +1381,12 @@
     const actions = document.createElement('div');
     actions.className = 'actions';
     actions.append(exportButton, clearRecords);
-    section.append(heading, label, adsLabel, ...playbackOptions, note, statistics, state,
+    section.append(heading, label, adsLabel, ...playbackOptions, note, captureBox, statistics, state,
         diagnosticLabel, recent, actions, diagnosticNote);
     shadow.append(style, section, button);
     document.body.append(host);
     ui = { host, button, section, state, statisticNodes, recentList, recentEmpty,
-      recentSignature: '' };
+      recentSignature: '', captureState };
   }
   function renderStatistics() {
     for (const [id, node] of ui.statisticNodes) {
@@ -764,6 +1418,16 @@
       ui.recentList.append(item);
     }
   }
+  function renderCapture() {
+    const megabytes = bytes => (bytes / 1048576).toFixed(1) + 'MB';
+    const duration = document.querySelector('#movie_player video')?.duration;
+    const text = !settings.captureVideo ? '수집이 꺼져 있습니다. 켜면 새로고침 후 재생한 부분부터 수집합니다.' :
+        capture.protected ? '보호된(DRM) 영상이라 저장할 수 없습니다.' :
+        `영상 ${megabytes(bestCaptureGroup('video')?.bytes || 0)} · 오디오 ${megabytes(bestCaptureGroup('audio')?.bytes || 0)}` +
+        ` · 확보 구간 ${Math.round(captureCoverage('video', duration) * 100)}%` +
+        (capture.full ? ' · 2GB 한도 도달' : '');
+    if (ui.captureState.textContent !== text) ui.captureState.textContent = text;
+  }
   function tick() {
     scheduled = false;
     syncPolicy();
@@ -791,6 +1455,7 @@
         const active = qualities.find(([id]) => id === currentQuality)?.[1] || '플레이어 대기 중';
         const text = `현재 ${active} · 광고 요청 차단 ${stats.blockedRequests + stats.nativeBlockedRequests}건`;
         if (ui.state.textContent !== text) ui.state.textContent = text;
+        renderCapture();
       }
     }
   }
@@ -804,6 +1469,7 @@
   });
   window.addEventListener('yt-navigate-start', cancelPendingSkip, true);
   window.addEventListener('yt-navigate-finish', () => {
+    if (settings.captureVideo && capture.videoId !== currentVideoId()) resetCapture();
     cancelPendingSkip();
     clickedSkipButton = null;
     lastQualityAttempt = -Infinity;
