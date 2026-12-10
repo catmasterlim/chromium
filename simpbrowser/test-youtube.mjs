@@ -159,10 +159,10 @@ try {
   await navigate(fixtureUrl);
   assert.equal(await evaluate('window.beforePage'), true);
   passed('installed-before-page-scripts');
-  assert.equal((await evaluate(status)).version, 11);
+  assert.equal((await evaluate(status)).version, 12);
   assert.equal((await evaluate(status)).nativeSkip, true);
   assert.equal(await evaluate(`typeof window.simpbrowserNativeClick`), 'undefined');
-  passed('ad-module-version-11-installed-with-private-native-activation');
+  passed('ad-module-version-12-installed-with-private-native-activation');
   const defaults = await evaluate(status);
   assert.equal(defaults.ads, false);
   assert.equal(defaults.autoSkip, true);
@@ -513,6 +513,19 @@ try {
   await evaluate(`document.querySelector('#movie_player').classList.remove('ad-showing')`);
   passed('finite-ad-seek-only-no-live-or-normal-video-seek');
   await waitFor('!document.querySelector("video").muted', 'ad mute restored');
+  // The real player re-applies its unmuted state when the next ad loads.
+  await evaluate(`window.testTime=0;window.testDuration=Infinity;document.querySelector('#movie_player').classList.add('ad-showing')`);
+  await waitFor('document.querySelector("video").muted', 'ad muted');
+  await evaluate(`document.querySelector('video').muted=false`);
+  await sleep(150);
+  assert.equal(await evaluate('document.querySelector("video").muted'), true, 'player unmute during an ad is undone at once');
+  await evaluate(`document.querySelector('video').dispatchEvent(new Event('loadstart'));document.querySelector('video').muted=false`);
+  await waitFor('document.querySelector("video").muted', 'ad stays muted after the next ad loads');
+  await evaluate(`document.querySelector('#movie_player').classList.remove('ad-showing')`);
+  await waitFor('!document.querySelector("video").muted', 'mute restored after re-muted ad');
+  await sleep(300);
+  assert.equal(await evaluate('document.querySelector("video").muted'), false);
+  passed('ad-mute-survives-player-unmuting');
   await evaluate(`window.testDuration=1800;window.testTime=15;document.querySelector('#movie_player').classList.add('ad-showing')`);
   await sleep(1200);
   assert.equal(await evaluate('window.testTime'), 15);

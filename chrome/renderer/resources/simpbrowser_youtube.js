@@ -13,7 +13,7 @@
           domain => host === domain || host.endsWith('.' + domain))) return;
   const key = Symbol.for('simpbrowser.youtube.v1');
   if (window[key]) return;
-  const moduleVersion = 11;
+  const moduleVersion = 12;
 
   const storageKey = 'simpbrowser.youtube.settings.v1';
   const qualities = [
@@ -441,6 +441,26 @@
     }
     return serverAd;
   }
+  // The YouTube player re-applies its own volume state (unmuting) whenever it
+  // loads the next ad video, so the mute is re-asserted for the whole ad.
+  function muteAdVideo(video) {
+    if (!adPlayback) adPlayback = { video, muted: video.muted };
+    if (!video.muted) video.muted = true;
+  }
+  function onAdMediaEvent(event) {
+    const video = event.target;
+    if (!settings.muteAds || !(video instanceof HTMLVideoElement) || video.muted) return;
+    const player = video.closest('#movie_player, #player-container .html5-video-player');
+    if (!player) return;
+    const ad = player.classList.contains('ad-showing') || player.classList.contains('ad-interrupting') ||
+        (wasAd && adPlayback?.video === video);
+    if (!ad) return;
+    if (adPlayback && adPlayback.video !== video) restoreAdPlayback();
+    muteAdVideo(video);
+  }
+  for (const type of ['volumechange', 'loadstart', 'loadeddata', 'play', 'playing']) {
+    document.addEventListener(type, onAdMediaEvent, true);
+  }
   function restoreAdPlayback() {
     if (!adPlayback) return;
     if (adPlayback.video.muted) adPlayback.video.muted = adPlayback.muted;
@@ -490,10 +510,7 @@
     }
     const video = player.querySelector('video');
     if (adPlayback && (adPlayback.video !== video || !settings.muteAds)) restoreAdPlayback();
-    if (settings.muteAds && video && !adPlayback) {
-      adPlayback = { video, muted: video.muted };
-      video.muted = true;
-    }
+    if (settings.muteAds && video) muteAdVideo(video);
     if (settings.autoSkip && skip) {
       queueSkip(player, skip);
       return;
