@@ -13,7 +13,7 @@
           domain => host === domain || host.endsWith('.' + domain))) return;
   const key = Symbol.for('simpbrowser.youtube.v1');
   if (window[key]) return;
-  const moduleVersion = 12;
+  const moduleVersion = 13;
 
   const storageKey = 'simpbrowser.youtube.settings.v1';
   const qualities = [
@@ -347,12 +347,14 @@
     } catch { sheet = null; }
   }
   // Small promotional popups: in-player overlay banners, companion cards,
-  // product/sponsor badges and Premium/promo mealbars. Hiding is purely
+  // product/sponsor badges, timed shopping shelves (shown over the player,
+  // most visibly in fullscreen) and Premium/promo mealbars. Hiding is purely
   // cosmetic: no requests, player data or playback state are changed.
   const popupCss = `
     .ytp-ad-overlay-container, .ytp-ad-overlay-slot, .ytp-ad-overlay-image,
     .ytp-ad-text-overlay, .ytp-ad-image-overlay, .ytp-ad-overlay-ad-info-dialog-container,
     .ytp-suggested-action, .ytp-featured-product, .ytp-paid-content-overlay,
+    .ytp-timely-shelf-overlay, yt-shopping-timely-shelf-view-model,
     ytd-companion-slot-renderer, ytd-action-companion-ad-renderer,
     ytd-player-legacy-desktop-watch-ads-renderer, #player-ads,
     ytd-engagement-panel-section-list-renderer[target-id="engagement-panel-ads"],

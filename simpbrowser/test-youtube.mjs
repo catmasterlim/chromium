@@ -159,7 +159,7 @@ try {
   await navigate(fixtureUrl);
   assert.equal(await evaluate('window.beforePage'), true);
   passed('installed-before-page-scripts');
-  assert.equal((await evaluate(status)).version, 12);
+  assert.equal((await evaluate(status)).version, 13);
   assert.equal((await evaluate(status)).nativeSkip, true);
   assert.equal(await evaluate(`typeof window.simpbrowserNativeClick`), 'undefined');
   passed('ad-module-version-12-installed-with-private-native-activation');
@@ -287,15 +287,15 @@ try {
   assert.equal(await evaluate('window.testTime'), 0);
   await evaluate(`document.querySelector('#movie_player').classList.remove('ad-showing')`);
   passed('non-skippable-ad-waits-unless-force-enabled-and-mute-option-independent');
-  await evaluate(`(()=>{const p=document.querySelector('#movie_player');const o=document.createElement('div');o.className='ytp-ad-overlay-container';o.id='popup-overlay';o.textContent='Overlay ad';p.append(o);const m=document.createElement('ytd-mealbar-promo-renderer');m.id='popup-mealbar';m.textContent='Promo';document.body.append(m);const c=document.createElement('div');c.id='popup-control';c.className='ytp-chrome-bottom';c.textContent='controls';p.append(c)})()`);
-  const popupHidden = `['#popup-overlay','#popup-mealbar'].every(s=>getComputedStyle(document.querySelector(s)).display==='none')`;
+  await evaluate(`(()=>{const p=document.querySelector('#movie_player');const o=document.createElement('div');o.className='ytp-ad-overlay-container';o.id='popup-overlay';o.textContent='Overlay ad';p.append(o);const m=document.createElement('ytd-mealbar-promo-renderer');m.id='popup-mealbar';m.textContent='Promo';document.body.append(m);const s=document.createElement('div');s.className='ytp-timely-shelf-overlay';s.id='popup-shelf';s.textContent='Shop item';p.append(s);const c=document.createElement('div');c.id='popup-control';c.className='ytp-chrome-bottom';c.textContent='controls';p.append(c)})()`);
+  const popupHidden = `['#popup-overlay','#popup-mealbar','#popup-shelf'].every(s=>getComputedStyle(document.querySelector(s)).display==='none')`;
   await waitFor(popupHidden, 'small popup ads hidden by default');
   assert.notEqual(await evaluate(`getComputedStyle(document.querySelector('#popup-control')).display`), 'none');
   await option('hidePopups', false);
-  await waitFor(`['#popup-overlay','#popup-mealbar'].every(s=>getComputedStyle(document.querySelector(s)).display!=='none')`, 'popup hiding released');
+  await waitFor(`['#popup-overlay','#popup-mealbar','#popup-shelf'].every(s=>getComputedStyle(document.querySelector(s)).display!=='none')`, 'popup hiding released');
   await option('hidePopups', true);
   await waitFor(popupHidden, 'popup hiding re-enabled without reload');
-  await evaluate(`['#popup-overlay','#popup-mealbar','#popup-control'].forEach(s=>document.querySelector(s).remove())`);
+  await evaluate(`['#popup-overlay','#popup-mealbar','#popup-shelf','#popup-control'].forEach(s=>document.querySelector(s).remove())`);
   passed('small-popup-ads-hidden-by-option-without-network-changes');
   await setSaveOption('captureVideo', true);
   await setSaveOption('savePanel', 'open');
